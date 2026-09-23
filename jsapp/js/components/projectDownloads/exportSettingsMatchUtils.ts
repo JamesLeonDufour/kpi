@@ -1,6 +1,6 @@
 import isEqual from 'lodash.isequal'
+import { DEFAULT_EXPORT_SETTINGS, type ExportTypeName } from '#/components/projectDownloads/exportsConstants'
 import type { ExportDataResponse, ExportSetting, ExportSettingSettings } from '#/dataInterface'
-import { DEFAULT_EXPORT_SETTINGS, ExportTypeName } from '#/components/projectDownloads/exportsConstants'
 
 interface ExportSettingsMatchInput {
   fields?: unknown
@@ -144,10 +144,7 @@ export function normalizeExportSettingsForMatching(
   }
 }
 
-export function findMatchingExportSettingForExport(
-  exportData: ExportDataResponse,
-  exportSettings: ExportSetting[],
-) {
+export function findMatchingExportSettingForExport(exportData: ExportDataResponse, exportSettings: ExportSetting[]) {
   const normalizedExportData = normalizeExportSettingsForMatching(exportData.data)
 
   return exportSettings.find((exportSetting) => {

@@ -9,8 +9,11 @@ import {
 } from '#/api/react-query/survey-data'
 import { getLanguageIndex } from '#/assetUtils'
 import bem from '#/bem'
+import ActionIcon from '#/components/common/ActionIcon'
+import Menu from '#/components/common/Menu'
 import SimpleTable from '#/components/common/SimpleTable'
 import Button from '#/components/common/button'
+import Icon from '#/components/common/icon'
 import LoadingSpinner from '#/components/common/loadingSpinner'
 import { PERMISSIONS_CODENAMES } from '#/components/permissions/permConstants'
 import { userCan } from '#/components/permissions/utils'
@@ -24,7 +27,11 @@ import {
 } from '#/components/projectDownloads/exportsConstants'
 import { openDeleteExportModal } from '#/components/projectDownloads/openDeleteExportModal'
 import type { AssetResponse, ExportDataLang, ExportDataResponse, ExportSetting } from '#/dataInterface'
+import envStore from '#/envStore'
 import { formatTime, notify } from '#/utils'
+
+/** Appended to the instance's `support_url`. */
+const SYNCHRONOUS_EXPORTS_SUPPORT_URL = 'synchronous_exports.html'
 
 interface ProjectExportsListProps {
   asset: AssetResponse
@@ -200,6 +207,8 @@ export default function ProjectExportsList(props: ProjectExportsListProps) {
     return languageDisplay
   }
 
+  const canDeleteExports = userCan(PERMISSIONS_CODENAMES.view_submissions, props.asset)
+
   function getRows() {
     return rows.map((exportData) => {
       const exportType = exportData.data.type
@@ -216,33 +225,6 @@ export default function ProjectExportsList(props: ProjectExportsListProps) {
           {renderBooleanAnswer(exportData.data.fields_from_all_versions)}
         </Text>,
         <Flex gap='xs' justify='flex-end' align='center' direction='row' wrap='nowrap' key='buttons'>
-          {/*
-            Sync links regenerate the export on every request, so they can be
-            pasted straight into Excel / Power BI / Google Sheets as a live
-            data source. Only shown when this export can be traced back to a
-            saved export setting, since that is what the URL belongs to.
-          */}
-          {matchingExportSetting && (
-            <React.Fragment>
-              <Button
-                type='text'
-                size='m'
-                startIcon='link'
-                label={t('CSV')}
-                tooltip={t('Copy synchronous CSV link')}
-                onClick={() => copySyncLink(matchingExportSetting.data_url_csv, 'CSV')}
-              />
-              <Button
-                type='text'
-                size='m'
-                startIcon='link'
-                label={t('XLSX')}
-                tooltip={t('Copy synchronous XLSX link')}
-                onClick={() => copySyncLink(matchingExportSetting.data_url_xlsx, 'XLSX')}
-              />
-            </React.Fragment>
-          )}
-
           {exportData.status === ExportStatusName.complete && (
             <Button
               type='secondary'
@@ -257,6 +239,24 @@ export default function ProjectExportsList(props: ProjectExportsListProps) {
             />
           )}
 
+          {/*
+            Sync links regenerate the export on every request, so they can be
+            pasted straight into Excel / Power BI / Google Sheets as a live
+            data source. Only shown when this export can be traced back to a
+            saved export setting, since that is what the URL belongs to.
+            XLSX is surfaced directly as the common case; CSV lives in the menu.
+          */}
+          {matchingExportSetting && (
+            <Button
+              type='secondary'
+              size='m'
+              startIcon='link'
+              label={t('XLSX')}
+              tooltip={t('Copy synchronous XLSX link')}
+              onClick={() => copySyncLink(matchingExportSetting.data_url_xlsx, 'XLSX')}
+            />
+          )}
+
           {exportData.status === ExportStatusName.error && (
             <span className='right-tooltip' data-tip={exportData.messages?.error}>
               {t('Export Failed')}
@@ -267,14 +267,34 @@ export default function ProjectExportsList(props: ProjectExportsListProps) {
             <span className='animate-processing'>{t('Processing…')}</span>
           )}
 
-          {userCan(PERMISSIONS_CODENAMES.view_submissions, props.asset) && (
-            <Button
-              type='secondary-danger'
-              size='m'
-              startIcon='trash'
-              isPending={deletingExports.has(exportData.uid)}
-              onClick={() => deleteExport(exportData.uid)}
-            />
+          {(matchingExportSetting || canDeleteExports) && (
+            <Menu closeOnItemClick position='bottom-end' offset={2}>
+              <Menu.Target>
+                <ActionIcon size='md' variant='transparent' iconName='more' tooltip={t('More actions')} />
+              </Menu.Target>
+
+              <Menu.Dropdown>
+                {matchingExportSetting && (
+                  <Menu.Item
+                    leftSection={<Icon name='link' size='s' />}
+                    onClick={() => copySyncLink(matchingExportSetting.data_url_csv, 'CSV')}
+                  >
+                    {t('Copy synchronous CSV link')}
+                  </Menu.Item>
+                )}
+
+                {canDeleteExports && (
+                  <Menu.Item
+                    color='red'
+                    leftSection={<Icon name='trash' size='s' />}
+                    disabled={deletingExports.has(exportData.uid)}
+                    onClick={() => deleteExport(exportData.uid)}
+                  >
+                    {t('Delete')}
+                  </Menu.Item>
+                )}
+              </Menu.Dropdown>
+            </Menu>
           )}
         </Flex>,
       ]
@@ -297,7 +317,23 @@ export default function ProjectExportsList(props: ProjectExportsListProps) {
 
   return (
     <React.Fragment>
-      <bem.FormView__cell m={['page-subtitle']}>{t('Exports')}</bem.FormView__cell>
+      <bem.FormView__cell m={['page-subtitle']}>
+        <Flex gap='sm' align='baseline' wrap='wrap'>
+          {t('Exports')}
+          {envStore.isReady && envStore.data.support_url && (
+            <Text
+              component='a'
+              size='sm'
+              fw='normal'
+              href={envStore.data.support_url + SYNCHRONOUS_EXPORTS_SUPPORT_URL}
+              target='_blank'
+              rel='noreferrer'
+            >
+              {t('About synchronous export links')}
+            </Text>
+          )}
+        </Flex>
+      </bem.FormView__cell>
 
       <SimpleTable
         head={[

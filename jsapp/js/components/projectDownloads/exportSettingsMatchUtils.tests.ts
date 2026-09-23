@@ -1,5 +1,5 @@
-import type { ExportDataResponse, ExportSetting } from '#/dataInterface'
 import { ExportStatusName, ExportTypeName } from '#/components/projectDownloads/exportsConstants'
+import type { ExportDataResponse, ExportSetting } from '#/dataInterface'
 import { findMatchingExportSettingForExport, normalizeExportSettingsForMatching } from './exportSettingsMatchUtils'
 
 const EXPORT_DATA_RESPONSE: ExportDataResponse = {
