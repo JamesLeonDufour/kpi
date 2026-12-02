@@ -307,7 +307,9 @@ class CaseEvent(models.Model):
     class Meta:
         ordering = ['-pk']
         indexes = [
-            models.Index(fields=['table', 'record_key']),
+            models.Index(
+                fields=['table', 'record_key'], name='kobo_cases_table_key_idx'
+            ),
         ]
 
     def __str__(self):
