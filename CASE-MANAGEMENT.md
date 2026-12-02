@@ -58,7 +58,10 @@ Existing kpi files touched (all changes are additive and small):
 - `jsapp/js/router/routerConstants.ts`, `jsapp/js/router/router.tsx`,
   `jsapp/js/components/Drawer.tsx`, `jsapp/js/components/submissions/table.tsx`,
   `jsapp/js/components/submissions/table.scss`,
-  `jsapp/js/components/formSubScreens.js`, `jsapp/js/components/formViewSideTabs.js`
+  `jsapp/js/project/FormSubScreens.tsx` (settings screen),
+  `jsapp/js/project/FormViewSideTabs.utils.ts` (settings side tab). Before the
+  2026-12-02 upstream sync these lived in the old `formSubScreens.js` /
+  `formViewSideTabs.js`, which upstream converted to TypeScript.
 
 ## Deploying on an existing kobo-install server
 
@@ -86,8 +89,8 @@ mode"), so no installer changes are needed.
        jsapp/js/components/Drawer.tsx \
        jsapp/js/components/submissions/table.tsx \
        jsapp/js/components/submissions/table.scss \
-       jsapp/js/components/formSubScreens.js \
-       jsapp/js/components/formViewSideTabs.js
+       jsapp/js/project/FormSubScreens.tsx \
+       jsapp/js/project/FormViewSideTabs.utils.ts
    git commit -m "Add case management MVP (kobo_cases app + Case Data UI)"
    git remote add fork git@github.com:<you>/kpi.git
    git push fork case-management-mvp
