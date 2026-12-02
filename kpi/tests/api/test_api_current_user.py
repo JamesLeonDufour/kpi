@@ -265,6 +265,7 @@ class CurrentUserTestCase(BaseTestCase):
             },
             'last_login': None,
             'extra_details__uid': self.user.extra_details.uid,
+            'can_create_assets': True,
         }
 
     @override_config(EXPOSE_GIT_REV=True)

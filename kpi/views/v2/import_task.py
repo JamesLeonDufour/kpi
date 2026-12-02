@@ -1,7 +1,7 @@
-# coding: utf-8
 import base64
 
 from allauth.account.adapter import get_adapter
+from django.urls import Resolver404
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import exceptions, status, viewsets
 from rest_framework.response import Response
@@ -10,7 +10,8 @@ from rest_framework.reverse import reverse
 from kobo.apps.openrosa.libs.utils.viewer_tools import (
     get_human_readable_client_user_agent,
 )
-from kpi.models import ImportTask
+from kpi.constants import ASSET_TYPE_COLLECTION
+from kpi.models import Asset, ImportTask
 from kpi.models.import_export_task import ImportExportStatusChoices
 from kpi.schema_extensions.v2.imports.serializers import (
     ImportCreateRequestSerializer,
@@ -22,6 +23,12 @@ from kpi.serializers.v2.import_task import (
     ImportTaskSerializer,
 )
 from kpi.tasks import import_in_background
+from kpi.utils.models import resolve_url_to_asset
+from kpi.utils.object_permission import get_database_user
+from kpi.utils.permissions import (
+    raise_if_cannot_create_assets,
+    user_can_create_assets,
+)
 from kpi.utils.schema_extensions.markdown import read_md
 from kpi.utils.schema_extensions.response import (
     open_api_200_ok_response,
@@ -95,6 +102,10 @@ class ImportTaskViewSet(viewsets.ReadOnlyModelViewSet):
     def create(self, request, *args, **kwargs):
         if self.request.user.is_anonymous:
             raise exceptions.NotAuthenticated()
+        user = get_database_user(request.user)
+        destination = request.POST.get('destination', None)
+        if not user_can_create_assets(user) and self._creates_new_assets(destination):
+            raise_if_cannot_create_assets(user)
         itask_data = {
             'library': request.POST.get('library') not in ['false', False],
             # NOTE: 'filename' here comes from 'name' (!) in the POST data
@@ -131,3 +142,22 @@ class ImportTaskViewSet(viewsets.ReadOnlyModelViewSet):
             },
             status.HTTP_201_CREATED,
         )
+
+    @staticmethod
+    def _creates_new_assets(destination: str | None) -> bool:
+        """
+        Return whether an import into `destination` would create new assets.
+
+        Only an import over an existing asset that is not a collection
+        ("Replace form") updates in place; no destination, or a collection,
+        creates new assets. A destination that cannot be resolved counts as
+        creating, since the import would fail anyway.
+        """
+
+        if not destination:
+            return True
+        try:
+            asset = resolve_url_to_asset(destination)
+        except (Asset.DoesNotExist, Resolver404):
+            return True
+        return asset.asset_type == ASSET_TYPE_COLLECTION

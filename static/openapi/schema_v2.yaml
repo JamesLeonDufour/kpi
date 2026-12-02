@@ -20193,8 +20193,11 @@ components:
               type: string
         extra_details__uid:
           type: string
+        can_create_assets:
+          type: boolean
       required:
       - accepted_tos
+      - can_create_assets
       - date_joined
       - email
       - extra_details
@@ -22344,6 +22347,12 @@ components:
           readOnly: true
         extra_details__uid:
           type: string
+          readOnly: true
+        can_create_assets:
+          type: boolean
+          description: |-
+            False for a "Basic account": the front end can hide the buttons that
+            create projects or library items.
           readOnly: true
     PatchedDataBulkUpdate:
       type: object
