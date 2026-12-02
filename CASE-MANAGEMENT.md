@@ -291,6 +291,64 @@ Note the shared failure mode: **write-back is a Celery task and media fetches
 happen inside Enketo/Collect**, so none of these surfaced as a visible error.
 Both paths need to be checked in the logs rather than the browser.
 
+## Keeping the branch in sync with upstream
+
+The branch is periodically merged with `upstream/main`
+(`https://github.com/kobotoolbox/kpi`), most recently:
+
+| Date | Upstream commits | Up to | Pre-merge tag |
+|---|---|---|---|
+| 2026-09-01 | 276 | `36387f17f` | — |
+| 2026-12-02 | 495 | `372fb36d0` (release 2.026.43) | `pre-sync-2026-12-02` |
+
+Conflicts nearly always land in the same handful of upstream files this
+feature hooks into (see the list under *Architecture*). How they were
+resolved on 2026-12-02:
+
+| File | What upstream did | Resolution |
+|---|---|---|
+| `jsapp/js/components/formSubScreens.js` | Converted to TS as `jsapp/js/project/FormSubScreens.tsx` | Old file removed; Case Management `case` re-added in the TSX switch, wrapped in `DocumentTitle` like its neighbours |
+| `jsapp/js/components/formViewSideTabs.js` | Converted to TS; tab lists moved to `jsapp/js/project/FormViewSideTabs.utils.ts` | Old file removed; tab added to `getFormSettingsTabs()` next to Connect Projects (`manage_asset`) |
+| `jsapp/js/components/submissions/table.tsx` | Column visibility switched to `isFieldVisible(tableSettings, id)` (hidden-columns list) | Case columns kept; their always-visible exemption (`__case__/` prefix) moved onto the new filter |
+| `jsapp/js/router/router.tsx` | Lazy imports moved to `#/project/...` | Both sides kept |
+| `kobo/settings/base.py`, `kpi/urls/router_api_v2.py` | New app / import next to ours | Both sides kept |
+| `jsapp/js/components/caseData/caseTableRoute.tsx` | (no conflict) `stores/session` renamed `stores/profile` | Import updated. **This does not fail the webpack build**, only `tsc` |
+| `jsapp/js/components/projectDownloads/ProjectExportsList.tsx` | Same sync-link feature built upstream | Took upstream; see `SYNC-EXPORT-LINKS.md` |
+
+Also fixed during that sync: `CaseEvent`'s index now has an explicit name
+(`kobo_cases_table_key_idx`, matching migration `0002`), so `makemigrations`
+no longer proposes a spurious rename for `kobo_cases`.
+
+### Checklist for the next sync
+
+1. `git fetch upstream && git tag pre-sync-<date> && git merge upstream/main`.
+2. Resolve conflicts as above; then grep the branch's own files for imports
+   upstream moved:
+   `grep -ohE "from '#/[^']+'" jsapp/js/components/caseData/*` and check each
+   path still exists.
+3. **Type-check**: `npm run build:app` does not run `tsc`. Without a local
+   Node install, use the Dockerfile's `npm-install` stage:
+
+   ```bash
+   docker build --target npm-install -t kpi:npm .
+   docker run --rm -v "$PWD":/src:ro kpi:npm sh -c 'cp -r /src /tmp/w && cd /tmp/w \
+     && cp -r /srv/src/kpi/jsapp/fonts jsapp/ && ln -sfn /srv/src/kpi/node_modules node_modules \
+     && npx tsc -p tsconfig.json --noEmit'
+   ```
+
+   (`jsapp/fonts` holds generated icon types; without it every `IconName`
+   import errors.) Jest runs the same way with
+   `npx jest --config ./jsapp/jest/unit.config.ts <paths>`.
+4. Build the image and run `manage.py check`, `makemigrations --check --dry-run`
+   and `migrate --plan` in a one-off container against the real databases.
+   `makemigrations --check` also lists `hub`, `kpi`, `kobo_scim` and
+   `project_views` — that is upstream drift that exists on the deployed image
+   too; only `kobo_cases` entries are ours.
+5. Read the upstream release notes for the range merged
+   (`https://github.com/kobotoolbox/kpi/releases`): infrastructure changes
+   such as the PostgreSQL 18 move in 2.026.43 are announced there, not in
+   the code.
+
 ## MVP limitations
 
 - Case tables are visible to their **owner and (when shared) their
