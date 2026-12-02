@@ -32,6 +32,7 @@ from kpi.schema_extensions.v2.me.fields import (
 )
 from kpi.utils.gravatar_url import gravatar_url
 from kpi.utils.object_permission import get_database_user
+from kpi.utils.permissions import user_can_create_assets
 
 
 @extend_schema_field(ExtraDetailField)
@@ -57,6 +58,7 @@ class CurrentUserSerializer(serializers.ModelSerializer):
     accepted_tos = serializers.SerializerMethodField()
     organization = serializers.SerializerMethodField()
     extra_details__uid = serializers.SerializerMethodField()
+    can_create_assets = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -81,6 +83,7 @@ class CurrentUserSerializer(serializers.ModelSerializer):
             'accepted_tos',
             'organization',
             'extra_details__uid',
+            'can_create_assets',
         )
         read_only_fields = (
             'email',
@@ -104,6 +107,15 @@ class CurrentUserSerializer(serializers.ModelSerializer):
         if not most_recent_tos_update:
             return True
         return last_accepted > most_recent_tos_update
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_can_create_assets(self, obj: User) -> bool:
+        """
+        False for a "Basic account": the front end can hide the buttons that
+        create projects or library items.
+        """
+
+        return user_can_create_assets(get_database_user(obj))
 
     @extend_schema_field(DateJoinedField)
     def get_date_joined(self, obj):

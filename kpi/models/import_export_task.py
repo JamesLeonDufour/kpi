@@ -83,6 +83,7 @@ from kpi.utils.data_exports import (
 )
 from kpi.utils.log import logging
 from kpi.utils.models import _load_library_content, create_assets, resolve_url_to_asset
+from kpi.utils.permissions import raise_if_cannot_create_assets
 from kpi.utils.project_views import get_region_for_view
 from kpi.utils.rename_xls_sheet import (
     ConflictSheetError,
@@ -312,6 +313,11 @@ class ImportTask(ImportExportTask):
                 raise exceptions.PermissionDenied('user cannot update asset')
             else:
                 has_necessary_perm = True
+
+        # Same rule as `ImportTaskViewSet.create()`, checked again here in case
+        # the user became a basic account after the task was queued
+        if not dest_item or dest_item.asset_type == ASSET_TYPE_COLLECTION:
+            raise_if_cannot_create_assets(self.user)
 
         if 'url' in self.data:
             # Retrieve file name from URL

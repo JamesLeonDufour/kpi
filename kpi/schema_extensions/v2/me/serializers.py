@@ -36,5 +36,6 @@ MeListResponse = inline_serializer_class(
         'accepted_tos': serializers.BooleanField(),
         'organization': OrganizationField(),
         'extra_details__uid': serializers.CharField(),
+        'can_create_assets': serializers.BooleanField(),
     },
 )

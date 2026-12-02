@@ -47,4 +47,9 @@ export interface PatchedCurrentUser {
   readonly accepted_tos?: boolean
   readonly organization?: PatchedCurrentUserOrganization
   readonly extra_details__uid?: string
+  /**
+   * False for a "Basic account": the front end can hide the buttons that
+   * create projects or library items.
+   */
+  readonly can_create_assets?: boolean
 }

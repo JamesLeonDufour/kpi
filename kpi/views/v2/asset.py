@@ -96,6 +96,7 @@ from kpi.utils.bugfix import repair_file_column_content_and_save
 from kpi.utils.hash import calculate_hash
 from kpi.utils.kobo_to_xlsform import to_xlsform_structure
 from kpi.utils.object_permission import get_database_user, get_objects_for_user
+from kpi.utils.permissions import raise_if_cannot_create_assets
 from kpi.utils.schema_extensions.examples import generate_example_from_schema
 from kpi.utils.schema_extensions.markdown import read_md
 from kpi.utils.schema_extensions.response import (
@@ -490,6 +491,8 @@ class AssetViewSet(
         )
 
     def create(self, request, *args, **kwargs):
+        raise_if_cannot_create_assets(get_database_user(request.user))
+
         if CLONE_ARG_NAME in request.data:
             serializer = self._get_clone_serializer()
         else:

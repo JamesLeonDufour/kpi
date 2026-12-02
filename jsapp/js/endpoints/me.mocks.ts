@@ -38,6 +38,7 @@ export const meMockResponse: MeListResponse = {
     uid: 'orgWiPMsyx4oNEHXfqGhrbzt',
   },
   extra_details__uid: 'uTcCX9wL5royoPb4mHWcBz',
+  can_create_assets: true,
 }
 
 /**

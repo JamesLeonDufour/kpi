@@ -30,12 +30,22 @@ class ExtraUserDetail(StandardizeSearchableFieldMixin, models.Model):
         verbose_name='SSO exempt',
         help_text='Exempt from managed-SSO-only login',
     )
+    basic_account = models.BooleanField(
+        default=False,
+        verbose_name='Basic account',
+        help_text=(
+            'Cannot create new projects or library items (new, clone, XLSForm'
+            ' import). Projects shared with this user stay fully usable within'
+            ' the permissions granted on them.'
+        ),
+    )
 
     def __str__(self):
         return "{}'s data: {}".format(self.user.__str__(), repr(self.data))
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
+        self._initial_basic_account = self.basic_account
         self._initial_sso_exempt = self.sso_exempt
 
     def save(
@@ -76,6 +86,7 @@ class ExtraUserDetail(StandardizeSearchableFieldMixin, models.Model):
                 self.user.id,
                 self.validated_password,
             )
+        self._initial_basic_account = self.basic_account
         self._initial_sso_exempt = self.sso_exempt
 
     @classmethod

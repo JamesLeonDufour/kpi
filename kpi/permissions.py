@@ -21,6 +21,7 @@ from kpi.exceptions import DeploymentNotFound
 from kpi.mixins.validation_password_permission import ValidationPasswordPermissionMixin
 from kpi.models.asset import Asset, AssetSnapshot
 from kpi.utils.object_permission import get_database_user
+from kpi.utils.permissions import get_basic_account_denied_message, is_basic_account
 from kpi.utils.project_views import user_has_project_view_asset_perm
 
 
@@ -146,7 +147,16 @@ class AssetPermission(
 
     def has_permission(self, request, view):
         self.validate_password(request)
-        return super().has_permission(request=request, view=view)
+        allowed = super().has_permission(request=request, view=view)
+        if (
+            not allowed
+            and request.method == 'POST'
+            and getattr(view, 'action', None) == 'create'
+            and is_basic_account(get_database_user(request.user))
+        ):
+            # Tell a "Basic account" why, instead of DRF's generic message
+            self.message = get_basic_account_denied_message()
+        return allowed
 
     def has_object_permission(self, request, view, obj):
 

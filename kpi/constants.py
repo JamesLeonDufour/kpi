@@ -1,4 +1,3 @@
-# coding: utf-8
 SUBMISSION_FORMAT_TYPE_XML = 'xml'
 SUBMISSION_FORMAT_TYPE_JSON = 'json'
 
@@ -97,6 +96,9 @@ PERM_VIEW_SUBMISSIONS = 'view_submissions'
 PERM_PARTIAL_SUBMISSIONS = 'partial_submissions'
 PERM_CHANGE_SUBMISSIONS = 'change_submissions'
 PERM_VALIDATE_SUBMISSIONS = 'validate_submissions'
+
+# MODEL-LEVEL ONLY (never assigned on an asset)
+PERM_ADD_ASSET = 'add_asset'
 
 # CUSTOM PROJECT PERMISSIONS
 PERM_CHANGE_METADATA_ASSET = 'change_metadata_asset'

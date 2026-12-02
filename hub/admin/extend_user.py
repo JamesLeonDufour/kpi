@@ -20,6 +20,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.safestring import mark_safe
 
+from hub.models import ExtraUserDetail
 from kobo.apps.accounts.mfa.utils import user_has_active_mfa
 from kobo.apps.accounts.utils import user_is_managed_by_sso
 from kobo.apps.accounts.validators import (
@@ -91,6 +92,32 @@ class UserCreationForm(AdminUserCreationForm):
     def clean(self):
         self.cleaned_data['usable_password'] = 'true'
         super().clean()
+
+
+class BasicAccountInline(admin.StackedInline):
+    """
+    Shows the "Basic account" checkbox on the user change page. Ticking it
+    removes the user's ability to create new projects and library items
+    (see `hub.signals.sync_basic_account_permissions`).
+    """
+
+    model = ExtraUserDetail
+    fields = ('basic_account',)
+    verbose_name = 'Account restrictions'
+    verbose_name_plural = 'Account restrictions'
+    view_on_site = False
+    can_delete = False
+    max_num = 1
+    # Override H2 style to make inline section like other fieldsets
+    classes = ('no-upper',)
+
+    def has_add_permission(self, request, obj=None):
+        # The row is created along with the user (`hub.signals`); only offer to
+        # add one for an older user who has none
+        return (
+            obj is not None
+            and not ExtraUserDetail.objects.filter(user_id=obj.pk).exists()
+        )
 
 
 class OrgInline(admin.StackedInline):
@@ -190,6 +217,7 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
         InactiveUsersAsOfFilter,
         'is_active',
         'is_superuser',
+        ('extra_details__basic_account', admin.BooleanFieldListFilter),
         'date_joined',
     )
     search_default_field_lookups = [
@@ -238,6 +266,13 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
         elif is_active_filter == '0':
             actions.pop('mark_inactive', None)
         return actions
+
+    def get_inlines(self, request: HttpRequest, obj=None):
+        inlines = list(super().get_inlines(request, obj))
+        if obj is not None:
+            # Not on the "add user" page: the row is created with the user
+            inlines.append(BasicAccountInline)
+        return inlines
 
     def get_fieldsets(self, request: HttpRequest, obj=...):
         fieldsets = copy.deepcopy(super().get_fieldsets(request, obj))

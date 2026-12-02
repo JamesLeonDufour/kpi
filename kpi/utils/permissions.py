@@ -1,7 +1,7 @@
-# coding: utf-8
 from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Q
 
 """
@@ -14,6 +14,19 @@ shouldn't incur a penalty:
 """
 
 
+def get_basic_account_denied_message() -> str:
+    """
+    Message returned to a "Basic account" that tries to create an asset.
+    """
+
+    from django.utils.translation import gettext as t
+
+    return t(
+        'Your account cannot create new projects or library items.'
+        ' Ask an administrator, or ask to be shared an existing project.'
+    )
+
+
 def grant_default_model_level_perms(user):
     """
     Gives `user` unrestricted model-level access to Assets.
@@ -23,6 +36,8 @@ def grant_default_model_level_perms(user):
     from kpi.models import Asset
 
     grant_all_model_level_perms(user, models_or_content_types=[Asset])
+    if is_basic_account(user):
+        revoke_asset_creation_perm(user)
 
 
 def grant_all_model_level_perms(
@@ -77,6 +92,97 @@ def grant_all_model_level_perms(
     user.user_permissions.add(*permissions_to_assign)
 
 
+def is_basic_account(user) -> bool:
+    """
+    Return whether `user` is flagged as a "Basic account", i.e. is not allowed
+    to create new assets (projects or library items).
+    """
+
+    if is_user_anonymous(user):
+        return False
+    try:
+        return user.extra_details.basic_account
+    except ObjectDoesNotExist:
+        return False
+
+
 def is_user_anonymous(user):
     return user.is_anonymous or user.pk == settings.ANONYMOUS_USER_ID
 
+
+def raise_if_cannot_create_assets(user):
+    """
+    Raise `PermissionDenied` when `user` may not create new assets. Basic
+    accounts get a message that says why.
+    """
+
+    from rest_framework.exceptions import PermissionDenied
+
+    if user_can_create_assets(user):
+        return
+    if is_basic_account(user):
+        raise PermissionDenied(get_basic_account_denied_message())
+    raise PermissionDenied()
+
+
+def restore_asset_creation_perm(user):
+    """
+    Give back the model-level `kpi.add_asset` permission to `user`.
+    """
+
+    user.user_permissions.add(_get_add_asset_permission())
+    _clear_perm_cache(user)
+
+
+def revoke_asset_creation_perm(user):
+    """
+    Remove the model-level `kpi.add_asset` permission from `user`. Object-level
+    permissions on existing assets are left untouched.
+    """
+
+    user.user_permissions.remove(_get_add_asset_permission())
+    _clear_perm_cache(user)
+
+
+def user_can_create_assets(user) -> bool:
+    """
+    Return whether `user` may create a new asset (project, template, block,
+    question or collection), whatever the way: blank, clone or import.
+    """
+
+    from kpi.constants import PERM_ADD_ASSET
+
+    if is_user_anonymous(user) or not user.is_active or is_basic_account(user):
+        return False
+    if user.is_superuser:
+        return True
+    # Same answer as `user.has_perm('kpi.add_asset')` in one query, instead of
+    # loading every permission of the user (it is called on each `/me` request)
+    return Permission.objects.filter(
+        Q(user=user) | Q(group__user=user),
+        content_type__app_label='kpi',
+        codename=PERM_ADD_ASSET,
+    ).exists()
+
+
+def _clear_perm_cache(user):
+    """
+    Drop the permission caches that Django and `kpi.backends.ModelBackend` keep
+    on the user instance, so that `has_perm()` sees the change at once.
+    """
+
+    for attr in list(vars(user)):
+        if attr in ('_user_perm_cache', '_group_perm_cache') or attr.startswith(
+            '_perm_cache'
+        ):
+            delattr(user, attr)
+
+
+def _get_add_asset_permission():
+    from kpi.constants import PERM_ADD_ASSET
+    from kpi.models import Asset
+
+    return Permission.objects.get(
+        content_type=ContentType.objects.get_for_model(Asset),
+        codename=PERM_ADD_ASSET,
+    )
