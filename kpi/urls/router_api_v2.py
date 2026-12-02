@@ -2,6 +2,7 @@ from django.urls import include, path
 from rest_framework.renderers import JSONRenderer
 from rest_framework_extensions.routers import ExtendedDefaultRouter
 
+from kobo.apps.accounts.views import EmailConfirmationView, SocialAppView
 from kobo.apps.audit_log.urls import router as audit_log_router
 from kobo.apps.audit_log.views import ProjectHistoryLogViewSet
 from kobo.apps.hook.views.v2.hook import HookViewSet
@@ -11,9 +12,11 @@ from kobo.apps.kobo_cases.views import (
     CaseRecordViewSet,
     CaseTableViewSet,
 )
+from kobo.apps.kobo_scim.provisioning import SocialAccountProvisioningView
 from kobo.apps.languages.urls import router as language_router
 from kobo.apps.organizations.views import (
     OrganizationMemberViewSet,
+    OrganizationOwnershipTransferViewSet,
     OrganizationViewSet,
     OrgMembershipInviteViewSet,
 )
@@ -30,7 +33,6 @@ from kpi.constants import API_NAMESPACES
 from kpi.permissions import AdvancedSubmissionPermission
 from kpi.renderers import BasicHTMLRenderer
 from kpi.views.v2.asset import AssetViewSet
-from kpi.views.v2.attachment_audio_duration import AttachmentAudioDurationViewSet
 from kpi.views.v2.asset_export_settings import AssetExportSettingsViewSet
 from kpi.views.v2.asset_file import AssetFileViewSet
 from kpi.views.v2.asset_permission_assignment import AssetPermissionAssignmentViewSet
@@ -39,6 +41,7 @@ from kpi.views.v2.asset_submission_counts import AssetSubmissionCountsViewSet
 from kpi.views.v2.asset_usage import AssetUsageViewSet
 from kpi.views.v2.asset_version import AssetVersionViewSet
 from kpi.views.v2.attachment import AttachmentViewSet
+from kpi.views.v2.attachment_audio_duration import AttachmentAudioDurationViewSet
 from kpi.views.v2.attachment_delete import AttachmentDeleteViewSet
 from kpi.views.v2.authorized_application_user import AuthorizedApplicationUserViewSet
 from kpi.views.v2.data import DataViewSet
@@ -250,6 +253,11 @@ router_api_v2.register(
     OrgMembershipInviteViewSet,
     basename='organization-invites',
 )
+router_api_v2.register(
+    r'organizations/(?P<uid_organization>[^/.]+)/ownership-transfers',
+    OrganizationOwnershipTransferViewSet,
+    basename='organization-ownership-transfers',
+)
 
 router_api_v2.register(r'permissions', PermissionViewSet)
 router_api_v2.register(r'project-views', ProjectViewViewSet)
@@ -329,6 +337,34 @@ kobo_scim_url_patterns = [
         'scim/v2/',
         include('kobo.apps.kobo_scim.urls', namespace='kobo_scim'),
     ),
+    path(
+        'social-accounts/provisioning/',
+        SocialAccountProvisioningView.as_view(),
+        name='social-account-provisioning',
+    ),
+]
+
+# Declared here rather than registered on a router: the endpoint is a single
+# unauthenticated POST that requests mail, not a collection, and a router would
+# also expose list/retrieve routes over other people's email addresses
+email_confirmation_url_patterns = [
+    path(
+        'email-confirmations/',
+        EmailConfirmationView.as_view(),
+        name='email-confirmation',
+    ),
+]
+
+# Declared here instead of registering a router, for two reasons: a router would
+# also expose a list route, and hidden SSO providers must stay unlisted; and the
+# default router lookup regex (`[^/.]+`) would reject a `provider_id` containing a
+# dot, which `/accounts/oidc/<provider_id>/login/` accepts today
+social_app_url_patterns = [
+    path(
+        'social-apps/<str:provider_id>/',
+        SocialAppView.as_view(),
+        name='social-app-detail',
+    ),
 ]
 
 additional_urls = [
@@ -341,5 +377,7 @@ urls_patterns = (
     + supplement_url_patterns
     + qa_tag_tracker_url_patterns
     + kobo_scim_url_patterns
+    + email_confirmation_url_patterns
+    + social_app_url_patterns
     + additional_urls
 )

@@ -1,9 +1,10 @@
-import clonedeep from 'lodash.clonedeep'
+import { cloneDeep } from 'lodash-es'
 import { ASSET_TYPES, type AssetTypeName, GroupTypeBeginName, GroupTypeEndName } from '#/constants'
 import type { AssetContent } from '#/dataInterface'
 import type { KoboMatrixPlainData } from '#/formbuild/containers/KoboMatrix'
 import { recordKeys } from '#/utils'
-import type { FlatRow, FlatSurvey, Survey } from '../../../xlform/src/model.survey'
+import type { FlatChoice, FlatRow, FlatSurvey, Survey } from '../../../xlform/src/model.survey'
+import { getFormLanguages } from './importLanguages'
 
 /**
  * Asset type could be either the loaded asset type (editing an existing form)
@@ -94,6 +95,10 @@ export function unnullifyTranslations(surveyDataJSON: string, surveyInitialParam
         })
       })
     }
+
+    // Without a list in the JSON the backend keeps its stored one, which is `[null]` for a form that had no language.
+    // That stale null returns as an unnamed language beside the ones we just named, and then won't reopen.
+    surveyData.translations = [defaultLang, ...(surveyInitialParams.translations ?? []).slice(1)]
   }
 
   return JSON.stringify(surveyData)
@@ -102,13 +107,53 @@ export function unnullifyTranslations(surveyDataJSON: string, surveyInitialParam
 /**
  * @typedef NullifiedTranslations
  * @property {object} survey - Modified survey.
+ * @property {object} [choices] - Modified choices (only when they were passed in).
  * @property {Array<string|null>} translations - Modified translations.
  * @property {Array<string|null>} translations_0 - The original default language name.
  */
 interface NullifiedTranslations {
   survey: FlatRow[]
+  choices?: FlatChoice[]
   translations: Array<string | null>
   translations_0?: string | null
+}
+
+/**
+ * Applies `rewrite` to every translated value of every row, in place.
+ *
+ * Both sheets index their values by the same `translations` list, so a change to it has to reach both or choice
+ * labels end up under the wrong language. A single-language asset's plain string is normalized to an array first.
+ */
+function rewriteTranslatedValues(
+  sheets: Array<Array<FlatRow | FlatChoice>>,
+  translatedProps: string[],
+  rewrite: (values: Array<string | null>, row: FlatRow | FlatChoice) => Array<string | null>,
+) {
+  for (const rows of sheets) {
+    for (const row of rows) {
+      for (const translatedProp of translatedProps) {
+        const value = row[translatedProp]
+        if (!value) {
+          continue
+        }
+        row[translatedProp] = rewrite(Array.isArray(value) ? value : [value], row)
+      }
+    }
+  }
+}
+
+/**
+ * Copies the backend's generated name into `name` for rows that don't have one.
+ *
+ * `Row.finalize()` builds a missing name out of the default language's label, and an import can legitimately leave
+ * that slot blank. It throws on a blank one, halfway through `insertSurvey()`, so the rest of the block never lands.
+ */
+function preserveGeneratedNames(survey: FlatRow[]) {
+  for (const row of survey) {
+    if (!row.name && typeof row.$autoname === 'string' && row.$autoname !== '') {
+      row.name = row.$autoname
+    }
+  }
 }
 
 /**
@@ -119,6 +164,7 @@ interface NullifiedTranslations {
  * @param {Array<string>} translatedProps
  * @param {Array<object>} survey
  * @param {object} baseSurvey
+ * @param {Array<object>} [choices]
  * @return {NullifiedTranslations}
  */
 export function nullifyTranslations(
@@ -126,11 +172,19 @@ export function nullifyTranslations(
   translatedProps: string[],
   survey: FlatRow[],
   baseSurvey: FlatSurvey,
+  choices?: FlatChoice[],
 ): NullifiedTranslations {
   const data: NullifiedTranslations = {
-    survey: clonedeep(survey) as FlatRow[],
-    translations: clonedeep(translations),
+    survey: cloneDeep(survey) as FlatRow[],
+    translations: cloneDeep(translations),
   }
+  if (choices) {
+    data.choices = cloneDeep(choices) as FlatChoice[]
+  }
+
+  const sheets: Array<Array<FlatRow | FlatChoice>> = [data.survey ?? [], data.choices ?? []]
+  // An asset with nothing translated arrives without `translated` at all
+  const props = translatedProps ?? []
 
   if (typeof translations === 'undefined') {
     data.translations = [null]
@@ -145,62 +199,41 @@ export function nullifyTranslations(
 
   /*
   TRANSLATIONS HACK (Part 1/2):
-  all the coffee code assumes first language to be null, and we don't want
-  to introduce potential code-breaking refactor in old code, so we store
-  first language, then replace with null and reverse this just before saving
-  NOTE: when importing assets from Library into form, we need to make sure
-  the default language is the same (or force baseSurvey default language)
+  all the coffee code assumes first language to be null, and we don't want to introduce potential code-breaking refactor
+  in old code, so we store first language, then replace with null and reverse this just before saving
+  NOTE: `baseSurvey` means this is a Library import, so its values also have to be lined up against the form languages
   */
   if (baseSurvey) {
-    const formDefaultLang = baseSurvey._initialParams.translations_0 || null
-    if (data.translations[0] === formDefaultLang) {
-      // case 1: nothing to do - same default language in both
-    } else if (data.translations.includes(formDefaultLang)) {
-      // case 2: imported asset has form default language but not as first, so
-      // we need to reorder things
-      const defaultLangIndex = data.translations.indexOf(formDefaultLang)
+    const formLanguages = getFormLanguages(baseSurvey._initialParams)
+    const assetNamesALanguage = data.translations.length > 1 || data.translations[0] !== null
+    const formNamesALanguage = formLanguages.some((language) => language !== null)
 
-      // Remove default lang, then place it at the beginning
-      data.translations.splice(data.translations.indexOf(formDefaultLang), 1)
-      data.translations.unshift(formDefaultLang)
+    // An asset that names no language is left alone: its one value already sits in the form's default slot.
+    if (assetNamesALanguage && !formNamesALanguage) {
+      // Nothing to line the asset's names up against, so its default values share the form's unnamed slot and the
+      // names are dropped. A multi-language asset never gets here - `resolveImportLanguages` blocks it.
+      data.translations = [null]
+      rewriteTranslatedValues(sheets, props, (values) => [values[0]])
+    } else if (assetNamesALanguage) {
+      // Missing languages go at the end, as the "add these languages" prompt promised. A discard answer strips them
+      // from the content earlier.
+      const targetLanguages = [...formLanguages]
+      for (const language of data.translations) {
+        if (language && !targetLanguages.includes(language)) {
+          targetLanguages.push(language)
+        }
+      }
 
-      data.survey.forEach((row: FlatRow) => {
-        translatedProps.forEach((translatedProp) => {
-          const transletedPropArr = row[translatedProp] as string[]
-          if (transletedPropArr) {
-            // Pick the default lang translation, then place it at the beginning
-            const defaultLangTranslation = transletedPropArr.splice(defaultLangIndex, 1)[0]
-            transletedPropArr.unshift(defaultLangTranslation)
-          }
-        })
-      })
-    }
+      // Where each target slot's value sits in the asset's list (`-1` = nothing there). Read before the replacement.
+      const assetIndexes = targetLanguages.map((language) => data.translations.indexOf(language))
 
-    if (!data.translations.includes(formDefaultLang)) {
-      // case 3: imported asset doesn't have form default language, so we
-      // force it onto the asset as the first language and try setting some
-      // meaningful property value
-      data.translations.unshift(formDefaultLang)
-      data.survey.forEach((row: FlatRow) => {
-        translatedProps.forEach((translatedProp) => {
-          const translatedValue = row[translatedProp]
-          if (translatedValue) {
-            let propVal = null
-            if (row.name) {
-              propVal = row.name
-            } else if (row.$autoname) {
-              propVal = row.$autoname
-            }
-            if (Array.isArray(translatedValue)) {
-              translatedValue.unshift(propVal)
-            } else {
-              // Keep shape consistent for downstream code that expects
-              // translated props to be arrays indexed by language.
-              row[translatedProp] = [propVal, translatedValue]
-            }
-          }
-        })
-      })
+      data.translations = targetLanguages
+      // Done before the rewrite, which is what can leave the label a row would be named after blank
+      preserveGeneratedNames(data.survey)
+      // An empty slot beats a copy of another language, which would read like a real translation
+      rewriteTranslatedValues(sheets, props, (values) =>
+        assetIndexes.map((assetIndex) => (assetIndex === -1 ? null : (values[assetIndex] ?? null))),
+      )
     }
   }
 

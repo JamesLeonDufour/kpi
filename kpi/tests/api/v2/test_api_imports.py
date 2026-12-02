@@ -1,24 +1,29 @@
 # coding: utf-8
 import base64
 import unittest
+import zipfile
 from io import BytesIO
 
 import openpyxl
 import responses
 import xlwt
+from ddt import data, ddt, unpack
 from django.db import transaction
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.reverse import reverse
 
 from kobo.apps.kobo_auth.shortcuts import User
-from kpi.constants import ASSET_TYPE_BLOCK, ASSET_TYPE_QUESTION
-from kpi.models import Asset, ImportTask
+from kpi.constants import ASSET_TYPE_BLOCK, ASSET_TYPE_QUESTION, PERM_MANAGE_ASSET
+from kpi.models import Asset, ImportTask, ObjectPermission
 from kpi.models.import_export_task import ImportExportStatusChoices
 from kpi.tests.base_test_case import BaseTestCase
+from kpi.tests.utils.mock import patch_ssrf_dns
 from kpi.urls.router_api_v2 import URL_NAMESPACE as ROUTER_URL_NAMESPACE
 from kpi.utils.strings import to_str
 
 
+@ddt
 class AssetImportTaskTest(BaseTestCase):
     fixtures = ['test_data']
 
@@ -146,6 +151,7 @@ class AssetImportTaskTest(BaseTestCase):
             uid=detail_response.data['messages']['updated'][0]['uid']
         )
 
+    @patch_ssrf_dns()
     @responses.activate
     def test_import_asset_from_xls_url(self):
         # Host the XLS on a mock HTTP server
@@ -940,6 +946,7 @@ class AssetImportTaskTest(BaseTestCase):
         self._post_import_task_and_compare_created_asset_to_source(task_data,
                                                                    self.asset)
 
+    @patch_ssrf_dns()
     @responses.activate
     def test_import_non_xls_url(self):
         """
@@ -963,6 +970,55 @@ class AssetImportTaskTest(BaseTestCase):
                 'Unsupported format, or corrupt file'
             )
         )
+
+    @responses.activate
+    def test_import_from_internal_url_is_blocked_by_ssrf(self):
+        """
+        A URL resolving to an internal address must be rejected by the SSRF
+        guard: the task ends in error and never fetches the URL.
+        """
+        task_data = {
+            'url': 'http://127.0.0.1/form.xls',
+            'name': 'I should have been blocked (SSRF)',
+        }
+        post_url = reverse(self._get_endpoint('importtask-list'))
+        response = self.client.post(post_url, task_data)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        # Task completes right away due to `CELERY_TASK_ALWAYS_EAGER`
+        detail_response = self.client.get(response.data['url'])
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_response.data['status'], 'error')
+        self.assertIn('is not allowed', detail_response.data['messages']['error'])
+
+    @responses.activate
+    def test_import_from_url_redirecting_to_internal_is_blocked(self):
+        """
+        The SSRF guard must validate every hop of the redirect chain: a public
+        host that redirects to an internal address must be blocked, and the
+        internal URL must never be requested.
+        """
+        public_url = 'http://8.8.8.8/form.xls'
+        internal_url = 'http://127.0.0.1/meta'
+        responses.add(
+            responses.GET,
+            public_url,
+            status=status.HTTP_302_FOUND,
+            headers={'Location': internal_url},
+        )
+        task_data = {
+            'url': public_url,
+            'name': 'I redirect somewhere nasty',
+        }
+        post_url = reverse(self._get_endpoint('importtask-list'))
+        response = self.client.post(post_url, task_data)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        detail_response = self.client.get(response.data['url'])
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_response.data['status'], 'error')
+        self.assertIn('is not allowed', detail_response.data['messages']['error'])
+        # Only the initial (public) URL should have been requested
+        self.assertEqual(len(responses.calls), 1)
+        self.assertEqual(responses.calls[0].request.url, public_url)
 
     @unittest.skip
     def test_import_invalid_host_url(self):
@@ -1276,17 +1332,22 @@ class AssetImportTaskTest(BaseTestCase):
             == 'The `label` column is not translated'
         )
 
-    def test_import_xls_blocks_untranslated_column_in_choices_sheet(self):
+    @data(True, False)
+    def test_import_xls_blocks_untranslated_column_in_choices_sheet(
+        self, external_choices
+    ):
+        choices_sheet_name = 'external_choices' if external_choices else 'choices'
+        question_type = 'select_one_external' if external_choices else 'select_one'
         content = (
             (
                 'survey',
                 [
                     ['type', 'name', 'label::English (en)'],
-                    ['select_one gender', 'gender', 'Gender?'],
+                    [f'{question_type} gender', 'gender', 'Gender?'],
                 ],
             ),
             (
-                'choices',
+                choices_sheet_name,
                 [
                     ['list_name', 'name', 'label'],
                     ['gender', 'female', 'Female'],
@@ -1304,34 +1365,48 @@ class AssetImportTaskTest(BaseTestCase):
             == 'The `label` column is not translated'
         )
 
-    def test_import_xls_allows_fully_untranslated_form(self):
-        content = (
-            (
-                'survey',
-                [
-                    ['type', 'name', 'label', 'hint'],
-                    ['integer', 'age', 'Age?', 'in years'],
-                ],
-            ),
-        )
-        response = self._create_asset_from_xls(
-            content, 'No translations', excel_format='xlsx'
-        )
-        detail_response = self.client.get(response.data['url'])
-        assert detail_response.data['status'] == 'complete'
+    @data(
+        # include choices question, include external choices question, translate
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+        (True, True, True),
+        (True, False, True),
+        (False, True, True),
+        (False, False, True),
+    )
+    @unpack
+    def test_import_xls_allows_fully_untranslated_or_fully_translated_form(
+        self, include_choices, include_external_choices, translate
+    ):
+        label_column = 'label::English (en)' if translate else 'label'
+        hint_column = 'hint::English (en)' if translate else 'hint'
+        survey_content = [
+            ['type', 'name', label_column, hint_column],
+            ['integer', 'age', 'Age?', 'in years'],
+        ]
+        content = []
+        if include_choices:
+            survey_content.append(['select_one color', 'color', 'Fav color?'])
+            choices = [
+                ['list_name', 'name', label_column],
+                ['color', 'blue', 'Blue'],
+                ['color', 'red', 'Red'],
+            ]
+            content.append(('choices', choices))
+        if include_external_choices:
+            survey_content.append(['select_one_external pizza', 'pizza', 'Fav pizza?'])
+            choices = [
+                ['list_name', 'name', label_column],
+                ['pizza', 'cheese', 'Cheese'],
+                ['pizza', 'pepperoni', 'Pepperoni'],
+            ]
+            content.append(('external_choices', choices))
+        content = (('survey', survey_content), *content)
 
-    def test_import_xls_allows_fully_translated_form(self):
-        content = (
-            (
-                'survey',
-                [
-                    ['type', 'name', 'label::English (en)', 'hint::English (en)'],
-                    ['integer', 'age', 'Age?', 'in years'],
-                ],
-            ),
-        )
         response = self._create_asset_from_xls(
-            content, 'Fully translated', excel_format='xlsx'
+            content, 'Consistent translations', excel_format='xlsx'
         )
         detail_response = self.client.get(response.data['url'])
         assert detail_response.data['status'] == 'complete'
@@ -1362,6 +1437,7 @@ class AssetImportTaskTest(BaseTestCase):
         expected_name = 'A project with a new line'
         assert asset_response.data['name'] == expected_name
 
+    @patch_ssrf_dns()
     @responses.activate
     def test_import_to_existing_asset_from_xls_url_records_audit_log_info(self):
         self.asset.owner = self.user
@@ -1483,3 +1559,465 @@ class AssetImportTaskTest(BaseTestCase):
         assert result.status == ImportExportStatusChoices.ERROR
         error_message = result.messages['error']
         assert 'note_1' in error_message
+
+    @override_settings(MAX_CHOICES_SIZE_BYTES=200)
+    def test_import_raises_error_with_oversized_choices(self):
+        survey_sheet_content = [
+            ['type', 'name', 'label::English (en)'],
+            ['select_one fruit', 'fruit', 'Pick a fruit'],
+        ]
+        choices_sheet_content = [
+            ['list_name', 'name', 'label::English (en)'],
+            [
+                'fruit',
+                'apple',
+                'long long long long long long long long long long label',
+            ],
+            [
+                'fruit',
+                'banana',
+                'long long long long long long long long long long label',
+            ],
+            [
+                'fruit',
+                'cherry',
+                'long long long long long long long long long long label',
+            ],
+        ]
+        content = (
+            ('survey', survey_sheet_content),
+            ('choices', choices_sheet_content),
+        )
+
+        task_data = self._construct_xls_for_import(content, name='Oversized choices')
+        encoded_str = task_data['base64Encoded']
+        start_idx = encoded_str.index('base64') + 7
+        task_data['base64Encoded'] = encoded_str[start_idx:]
+        task = ImportTask.objects.create(user=self.asset.owner, data=task_data)
+        result = task.run()
+        assert result.status == ImportExportStatusChoices.ERROR
+        assert result.messages['error_type'] == 'ChoicesSizeLimitError'
+        assert 'The choices sheet is too large' in result.messages['error']
+        assert (
+            'https://support.kobotoolbox.org/external_file.html'
+            in result.messages['error']
+        )
+
+    @override_settings(MAX_CHOICES_SIZE_BYTES=200)
+    def test_import_raises_error_with_oversized_choices_via_api(self):
+        survey_sheet_content = [
+            ['type', 'name', 'label::English (en)'],
+            ['select_one fruit', 'fruit', 'Pick a fruit'],
+        ]
+        choices_sheet_content = [
+            ['list_name', 'name', 'label::English (en)'],
+            [
+                'fruit',
+                'apple',
+                'long long long long long long long long long long label',
+            ],
+            [
+                'fruit',
+                'banana',
+                'long long long long long long long long long long label',
+            ],
+            [
+                'fruit',
+                'cherry',
+                'long long long long long long long long long long label',
+            ],
+        ]
+        content = (
+            ('survey', survey_sheet_content),
+            ('choices', choices_sheet_content),
+        )
+
+        response = self._create_asset_from_xls(
+            content, 'Oversized choices API', excel_format='xlsx'
+        )
+        detail_response = self.client.get(response.data['url'])
+        assert detail_response.data['status'] == 'error'
+        assert detail_response.data['messages']['error_type'] == 'ChoicesSizeLimitError'
+        assert (
+            'The choices sheet is too large'
+            in detail_response.data['messages']['error']
+        )
+        assert (
+            'https://support.kobotoolbox.org/external_file.html'
+            in detail_response.data['messages']['error']
+        )
+
+    def test_import_with_normal_choices_succeeds(self):
+        survey_sheet_content = [
+            ['type', 'name', 'label::English (en)'],
+            ['select_one fruit', 'fruit', 'Pick a fruit'],
+        ]
+        choices_sheet_content = [
+            ['list_name', 'name', 'label::English (en)'],
+            ['fruit', 'apple', 'Apple'],
+            ['fruit', 'banana', 'Banana'],
+        ]
+        content = (
+            ('survey', survey_sheet_content),
+            ('choices', choices_sheet_content),
+        )
+
+        response = self._create_asset_from_xls(
+            content, 'Normal choices', excel_format='xlsx'
+        )
+        detail_response = self.client.get(response.data['url'])
+        assert detail_response.data['status'] == 'complete'
+        updated = detail_response.data['messages']['updated'][0]
+        created_asset = Asset.objects.get(uid=updated['uid'])
+        assert len(created_asset.content['choices']) == 2
+
+    @patch_ssrf_dns()
+    @responses.activate
+    @override_settings(MAX_CHOICES_SIZE_BYTES=200)
+    def test_import_url_zip_with_oversized_choices_does_not_save_earlier_assets(
+        self,
+    ):
+        def _build_xlsx_bytes(content):
+            wb = openpyxl.workbook.Workbook()
+            for sheet_name, sheet_content in content:
+                ws = wb.create_sheet(sheet_name)
+                for row_num, row_list in enumerate(sheet_content):
+                    for col_num, cell_value in enumerate(row_list):
+                        if cell_value is not None:
+                            ws.cell(row_num + 1, col_num + 1).value = cell_value
+            buf = BytesIO()
+            wb.save(buf)
+            return buf.getvalue()
+
+        form1_content = (
+            (
+                'survey',
+                [
+                    ['type', 'name', 'label::English (en)'],
+                    ['text', 'name', 'Your name?'],
+                ],
+            ),
+        )
+        form2_content = (
+            (
+                'survey',
+                [
+                    ['type', 'name', 'label::English (en)'],
+                    ['select_one fruit', 'fruit', 'Pick a fruit'],
+                ],
+            ),
+            (
+                'choices',
+                [
+                    ['list_name', 'name', 'label::English (en)'],
+                    [
+                        'fruit',
+                        'apple',
+                        'long long long long long long long long long label',
+                    ],
+                    [
+                        'fruit',
+                        'banana',
+                        'long long long long long long long long long label',
+                    ],
+                ],
+            ),
+        )
+
+        zip_buffer = BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w') as zf:
+            zf.writestr('form1.xlsx', _build_xlsx_bytes(form1_content))
+            zf.writestr('form2.xlsx', _build_xlsx_bytes(form2_content))
+
+        mock_zip_url = 'http://mock.kbtdev.org/bundle.zip'
+        responses.add(
+            responses.GET,
+            mock_zip_url,
+            content_type='application/zip',
+            body=zip_buffer.getvalue(),
+        )
+
+        asset_count_before = Asset.objects.count()
+        task_data = {
+            'url': mock_zip_url,
+            'name': 'Bundle with oversized form',
+        }
+        task = ImportTask.objects.create(user=self.asset.owner, data=task_data)
+        result = task.run()
+
+        assert result.status == ImportExportStatusChoices.ERROR
+        assert result.messages['error_type'] == 'ChoicesSizeLimitError'
+        assert Asset.objects.count() == asset_count_before
+
+    def test_list_links_each_import_to_its_detail(self):
+        task = ImportTask.objects.create(user=self.user, data='{}')
+        response = self.client.get(reverse(self._get_endpoint('importtask-list')))
+        assert response.status_code == status.HTTP_200_OK
+        detail_url = reverse(
+            self._get_endpoint('importtask-detail'), kwargs={'uid_import': task.uid}
+        )
+        assert response.data['results'][0]['uid'] == task.uid
+        assert response.data['results'][0]['url'].endswith(detail_url)
+
+
+class LibraryImportOwnershipTest(BaseTestCase):
+    """
+    Uploaded library assets must be transferred to the organization owner in a
+    multi-member organization, mirroring `AssetSerializer.create` (DEV-2873).
+    """
+
+    fixtures = ['test_data']
+
+    URL_NAMESPACE = ROUTER_URL_NAMESPACE
+
+    def setUp(self):
+        self.client.login(username='someuser', password='someuser')
+        self.user = User.objects.get(username='someuser')
+
+    @staticmethod
+    def _to_xls_encoded_stream(workbook, name):
+        stream = BytesIO()
+        workbook.save(stream)
+        stream.seek(0)
+        encoded_xlsx = base64.b64encode(stream.read())
+        return {
+            'base64Encoded': f'base64:{to_str(encoded_xlsx)}',
+            'name': name,
+        }
+
+    def _construct_xlsx_for_import(self, content, name):
+        workbook_to_import = openpyxl.workbook.Workbook()
+        for sheet_name, sheet_content in content:
+            worksheet = workbook_to_import.create_sheet(sheet_name)
+            for row_num, row_list in enumerate(sheet_content):
+                for col_num, cell_value in enumerate(row_list):
+                    if cell_value and cell_value is not None:
+                        worksheet.cell(row_num + 1, col_num + 1).value = cell_value
+        return self._to_xls_encoded_stream(workbook_to_import, name)
+
+    @staticmethod
+    def _block_content():
+        return (
+            (
+                'survey',
+                [
+                    ['type', 'name', 'label::English (en)'],
+                    ['text', 'q1', 'Question one'],
+                    ['text', 'q2', 'Question two'],
+                ],
+            ),
+        )
+
+    @staticmethod
+    def _library_content():
+        return (
+            (
+                'library',
+                [
+                    ['block', 'name', 'type', 'label'],
+                    ['flowers', 'rose', 'text', 'Describe the rose'],
+                    ['flowers', 'tulip', 'text', 'Describe the tulip'],
+                    [None, 'loner', 'text', 'A lone question'],
+                ],
+            ),
+        )
+
+    def _enable_mmo(self, owner, admin=None, member=None):
+        organization = owner.organization
+        organization.mmo_override = True
+        organization.save(update_fields=['mmo_override'])
+        if admin is not None:
+            organization.add_user(admin, is_admin=True)
+        if member is not None:
+            organization.add_user(member, is_admin=False)
+        return organization
+
+    def _post_upload(self, content, name, login_user=None):
+        if login_user is not None:
+            self.client.force_login(login_user)
+        task_data = self._construct_xlsx_for_import(content, name=name)
+        # No `destination` and no `library` flag: the view defaults `library`
+        # to True, matching a Library "Upload".
+        response = self.client.post(
+            reverse(self._get_endpoint('importtask-list')), task_data
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        detail_response = self.client.get(response.data['url'])
+        self.assertEqual(detail_response.data['status'], 'complete')
+        return detail_response.data['messages']
+
+    def test_org_admin_upload_transfers_block_to_org_owner(self):
+        """
+        Catches the bug where a Library XLSForm upload kept the uploading org
+        admin as owner instead of the organization owner.
+        """
+        owner = self.user
+        admin = User.objects.get(username='anotheruser')
+        self._enable_mmo(owner, admin)
+
+        messages = self._post_upload(
+            self._block_content(), 'Org block', login_user=admin
+        )
+        created = messages['created'][0]
+        self.assertEqual(created['kind'], 'asset')
+        asset = Asset.objects.get(uid=created['uid'])
+        self.assertEqual(asset.asset_type, ASSET_TYPE_BLOCK)
+        self.assertEqual(asset.owner, owner)
+        self.assertEqual(created['owner__username'], owner.username)
+        self.assertEqual(asset.created_by, admin.username)
+        self.assertTrue(asset.is_excluded_from_projects_list)
+        self.assertTrue(
+            ObjectPermission.objects.filter(
+                asset=asset,
+                user=admin,
+                permission__codename=PERM_MANAGE_ASSET,
+                deny=False,
+                inherited=False,
+            ).exists()
+        )
+
+    def test_org_admin_upload_transfers_library_collection_to_org_owner(self):
+        """
+        Catches the bug where a bulk library-sheet import created a collection
+        (and its children) owned by the uploading admin instead of the org
+        owner.
+        """
+        owner = self.user
+        admin = User.objects.get(username='anotheruser')
+        self._enable_mmo(owner, admin)
+
+        messages = self._post_upload(
+            self._library_content(), 'Org collection', login_user=admin
+        )
+        created = messages['created'][0]
+        self.assertEqual(created['kind'], 'collection')
+        collection = Asset.objects.get(uid=created['uid'])
+        self.assertEqual(collection.owner, owner)
+        self.assertEqual(created['owner__username'], owner.username)
+        self.assertEqual(collection.created_by, admin.username)
+        self.assertTrue(collection.is_excluded_from_projects_list)
+        self.assertTrue(
+            ObjectPermission.objects.filter(
+                asset=collection,
+                user=admin,
+                permission__codename=PERM_MANAGE_ASSET,
+                deny=False,
+                inherited=False,
+            ).exists()
+        )
+        children = collection.children.all()
+        self.assertTrue(children.exists())
+        for child in children:
+            self.assertEqual(child.owner, owner)
+            self.assertEqual(child.created_by, admin.username)
+            self.assertTrue(child.is_excluded_from_projects_list)
+            self.assertTrue(
+                ObjectPermission.objects.filter(
+                    asset=child,
+                    user=admin,
+                    permission__codename=PERM_MANAGE_ASSET,
+                    deny=False,
+                    inherited=False,
+                ).exists()
+            )
+
+    def test_org_owner_upload_keeps_ownership_and_grants_no_extra_perm(self):
+        """
+        Catches a regression where the org owner's own upload would be flagged
+        as transferred or granted a spurious extra ObjectPermission.
+        """
+        owner = self.user
+        self._enable_mmo(owner)
+
+        messages = self._post_upload(self._block_content(), 'Owner block')
+        created = messages['created'][0]
+        asset = Asset.objects.get(uid=created['uid'])
+        self.assertEqual(asset.owner, owner)
+        self.assertEqual(asset.created_by, owner.username)
+        self.assertFalse(asset.is_excluded_from_projects_list)
+        # No permissions assigned to anyone other than the owner.
+        self.assertFalse(
+            ObjectPermission.objects.filter(asset=asset).exclude(user=owner).exists()
+        )
+
+    def test_non_mmo_upload_keeps_uploader_as_owner(self):
+        """
+        Regression guard for the untouched path: a solo (non-MMO) user's upload
+        stays owned by them, since `get_real_owner` returns the uploader.
+        """
+        owner = self.user
+        self.assertFalse(owner.organization.is_mmo)
+
+        messages = self._post_upload(self._block_content(), 'Solo block')
+        created = messages['created'][0]
+        asset = Asset.objects.get(uid=created['uid'])
+        self.assertEqual(asset.owner, owner)
+        self.assertEqual(asset.created_by, owner.username)
+        self.assertFalse(asset.is_excluded_from_projects_list)
+
+    def test_org_member_can_delete_own_transferred_upload(self):
+        """
+        Catches the regression where transferring ownership without recording
+        `created_by` strips a plain org member of the right to delete their own
+        upload (the backend's non-owner delete rule requires
+        `created_by == user.username`).
+        """
+        owner = self.user
+        member = User.objects.get(username='anotheruser')
+        self._enable_mmo(owner, member=member)
+
+        messages = self._post_upload(
+            self._block_content(), 'Member block', login_user=member
+        )
+        uid = messages['created'][0]['uid']
+        asset = Asset.objects.get(uid=uid)
+        self.assertEqual(asset.owner, owner)
+        self.assertEqual(asset.created_by, member.username)
+
+        # The member (still logged in from the upload) deletes their upload.
+        response = self.client.delete(
+            reverse(self._get_endpoint('asset-detail'), kwargs={'uid_asset': uid})
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_204_NO_CONTENT, msg=response.data
+        )
+        remaining = Asset.objects.filter(uid=uid)
+        self.assertTrue(not remaining.exists() or remaining.first().pending_delete)
+
+    def test_org_member_can_delete_child_of_own_transferred_collection(self):
+        """
+        Catches the regression where children of a transferred collection only
+        inherit view/change (`HERITABLE_PERMISSIONS`), so without a per-child
+        manage grant the uploading member cannot delete a single item they
+        uploaded.
+        """
+        owner = self.user
+        member = User.objects.get(username='anotheruser')
+        self._enable_mmo(owner, member=member)
+
+        messages = self._post_upload(
+            self._library_content(), 'Member collection', login_user=member
+        )
+        collection = Asset.objects.get(uid=messages['created'][0]['uid'])
+        children = list(collection.children.all())
+        self.assertGreater(len(children), 1)
+        child = children[0]
+
+        # The member (still logged in from the upload) deletes a single child.
+        response = self.client.delete(
+            reverse(
+                self._get_endpoint('asset-detail'),
+                kwargs={'uid_asset': child.uid},
+            )
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_204_NO_CONTENT, msg=response.data
+        )
+        remaining_child = Asset.objects.filter(uid=child.uid)
+        self.assertTrue(
+            not remaining_child.exists() or remaining_child.first().pending_delete
+        )
+        # The collection and the other children are untouched.
+        self.assertTrue(Asset.objects.filter(uid=collection.uid).exists())
+        for other in children[1:]:
+            self.assertTrue(Asset.objects.filter(uid=other.uid).exists())

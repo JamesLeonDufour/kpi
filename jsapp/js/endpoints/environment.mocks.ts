@@ -1,6 +1,9 @@
+import { http, HttpResponse } from 'msw'
+import type { AuthConfiguration } from '#/api/models/authConfiguration'
 import { AuthThemeEnum } from '#/api/models/authThemeEnum'
 import type { EnvironmentResponse } from '#/api/models/environmentResponse'
-import { getApiV2EnvironmentRetrieveMockHandler } from '#/api/react-query/configuration/msw'
+import type { SocialApp } from '#/api/models/socialApp'
+import { getEnvironmentRetrieveMockHandler } from '#/api/react-query/configuration/msw'
 
 /**
  * Production-like environment configuration for testing.
@@ -81,7 +84,6 @@ export const environmentResponse = {
     ['BIH', 'Bosnia and Herzegovina'],
     ['BES', 'Bonaire, Sint Eustatius and Saba'],
     ['BWA', 'Botswana'],
-    ['BVT', 'Bouvet Island'],
     ['BRA', 'Brazil'],
     ['IOT', 'British Indian Ocean Territory'],
     ['BRN', 'Brunei Darussalam'],
@@ -110,7 +112,7 @@ export const environmentResponse = {
     ['CUB', 'Cuba'],
     ['CUW', 'Curaçao'],
     ['CYP', 'Cyprus'],
-    ['CZE', 'Czech Republic'],
+    ['CZE', 'Czechia'],
     ['DNK', 'Denmark'],
     ['DJI', 'Djibouti'],
     ['DMA', 'Dominica'],
@@ -121,6 +123,7 @@ export const environmentResponse = {
     ['GNQ', 'Equatorial Guinea'],
     ['ERI', 'Eritrea'],
     ['EST', 'Estonia'],
+    ['SWZ', 'Eswatini'],
     ['ETH', 'Ethiopia'],
     ['FLK', 'Falkland Islands (Malvinas)'],
     ['FRO', 'Faroe Islands'],
@@ -183,14 +186,13 @@ export const environmentResponse = {
     ['LTU', 'Lithuania'],
     ['LUX', 'Luxembourg'],
     ['MAC', 'Macao'],
-    ['MKD', 'Macedonia, The Former Yugoslav Republic of'],
     ['MDG', 'Madagascar'],
     ['MWI', 'Malawi'],
     ['MYS', 'Malaysia'],
     ['MDV', 'Maldives'],
     ['MLI', 'Mali'],
     ['MLT', 'Malta'],
-    ['MHL', 'Marshall Islands'],
+    ['MHL', 'Marshall Islands (the)'],
     ['MTQ', 'Martinique'],
     ['MRT', 'Mauritania'],
     ['MUS', 'Mauritius'],
@@ -209,7 +211,6 @@ export const environmentResponse = {
     ['NRU', 'Nauru'],
     ['NPL', 'Nepal'],
     ['NLD', 'Netherlands'],
-    ['ANT', 'Netherlands Antilles'],
     ['NCL', 'New Caledonia'],
     ['NZL', 'New Zealand'],
     ['NIC', 'Nicaragua'],
@@ -217,17 +218,18 @@ export const environmentResponse = {
     ['NGA', 'Nigeria'],
     ['NIU', 'Niue'],
     ['NFK', 'Norfolk Island'],
-    ['MNP', 'Northern Mariana Islands'],
+    ['MKD', 'North Macedonia'],
+    ['MNP', 'Northern Mariana Islands (the)'],
     ['NOR', 'Norway'],
     ['OMN', 'Oman'],
     ['PAK', 'Pakistan'],
     ['PLW', 'Palau'],
-    ['PSE', 'occupied Palestinian territory'],
+    ['PSE', 'Palestine, State of'],
     ['PAN', 'Panama'],
     ['PNG', 'Papua New Guinea'],
     ['PRY', 'Paraguay'],
     ['PER', 'Peru'],
-    ['PHL', 'Philippines'],
+    ['PHL', 'Philippines (the)'],
     ['PCN', 'Pitcairn'],
     ['POL', 'Poland'],
     ['PRT', 'Portugal'],
@@ -235,25 +237,25 @@ export const environmentResponse = {
     ['QAT', 'Qatar'],
     ['REU', 'Réunion'],
     ['ROU', 'Romania'],
-    ['RUS', 'Russian Federation'],
+    ['RUS', 'Russian Federation (the)'],
     ['RWA', 'Rwanda'],
     ['BLM', 'Saint Barthélemy'],
-    ['SHN', 'Saint Helena, Ascension and Tristan da Cunha'],
+    ['SHN', 'Saint Helena, Ascension and Tristan Da Cunha'],
     ['KNA', 'Saint Kitts and Nevis'],
     ['LCA', 'Saint Lucia'],
-    ['MAF', 'Saint Martin (French part)'],
+    ['MAF', 'Saint Martin (French Part)'],
     ['SPM', 'Saint Pierre and Miquelon'],
     ['VCT', 'Saint Vincent and the Grenadines'],
     ['WSM', 'Samoa'],
     ['SMR', 'San Marino'],
-    ['STP', 'São Tomé and Príncipe'],
+    ['STP', 'Sao Tome and Principe'],
     ['SAU', 'Saudi Arabia'],
     ['SEN', 'Senegal'],
     ['SRB', 'Serbia'],
     ['SYC', 'Seychelles'],
     ['SLE', 'Sierra Leone'],
     ['SGP', 'Singapore'],
-    ['SXM', 'Sint Maarten (Dutch part)'],
+    ['SXM', 'Sint Maarten (Dutch Part)'],
     ['SVK', 'Slovakia'],
     ['SVN', 'Slovenia'],
     ['SLB', 'Solomon Islands'],
@@ -263,14 +265,13 @@ export const environmentResponse = {
     ['ESP', 'Spain'],
     ['LKA', 'Sri Lanka'],
     ['SSD', 'South Sudan'],
-    ['SDN', 'Sudan'],
+    ['SDN', 'Sudan (the)'],
     ['SUR', 'Suriname'],
     ['SJM', 'Svalbard and Jan Mayen'],
-    ['SWZ', 'Swaziland'],
     ['SWE', 'Sweden'],
     ['CHE', 'Switzerland'],
-    ['SYR', 'Syrian Arab Republic'],
-    ['TWN', 'Taiwan, Province of China'],
+    ['SYR', 'Syrian Arab Republic (the)'],
+    ['TWN', 'Taiwan (Province of China)'],
     ['TJK', 'Tajikistan'],
     ['TZA', 'Tanzania, United Republic of'],
     ['THA', 'Thailand'],
@@ -280,23 +281,23 @@ export const environmentResponse = {
     ['TON', 'Tonga'],
     ['TTO', 'Trinidad and Tobago'],
     ['TUN', 'Tunisia'],
-    ['TUR', 'Turkey'],
+    ['TUR', 'Türkiye'],
     ['TKM', 'Turkmenistan'],
-    ['TCA', 'Turks and Caicos Islands'],
+    ['TCA', 'Turks and Caicos Islands (the)'],
     ['TUV', 'Tuvalu'],
     ['UGA', 'Uganda'],
     ['UKR', 'Ukraine'],
-    ['ARE', 'United Arab Emirates'],
+    ['ARE', 'United Arab Emirates (the)'],
     ['GBR', 'United Kingdom'],
-    ['USA', 'United States'],
     ['UMI', 'United States Minor Outlying Islands'],
+    ['USA', 'United States of America (the)'],
     ['URY', 'Uruguay'],
     ['UZB', 'Uzbekistan'],
     ['VUT', 'Vanuatu'],
-    ['VEN', 'Venezuela, Bolivarian Republic of'],
+    ['VEN', 'Venezuela (Bolivarian Republic of)'],
     ['VNM', 'Viet Nam'],
-    ['VGB', 'Virgin Islands, British'],
-    ['VIR', 'Virgin Islands, U.S.'],
+    ['VGB', 'Virgin Islands (British)'],
+    ['VIR', 'Virgin Islands (U.S.)'],
     ['WLF', 'Wallis and Futuna'],
     ['ESH', 'Western Sahara'],
     ['YEM', 'Yemen'],
@@ -347,10 +348,10 @@ export const environmentResponse = {
     theme: AuthThemeEnum.default,
     background_image_url: null,
     show_kobotoolbox_logo: true,
+    server_tag: null,
     logo_url: null,
     supporting_image_url: null,
     supporting_text: '',
-    allow_login_with_username: true,
   },
   project_metadata_fields: [
     {
@@ -440,10 +441,50 @@ export const environmentResponse = {
   stripe_public_key: 'pk_test_qliDXQRyVGPWmsYR69tB1NPx00ndTrJfVM',
   terms_of_service__sitewidemessage__exists: false,
   open_rosa_server: 'http://kc.kobo.local',
+  limited_count_max_rows: 100000000,
   allow_self_account_deletion: true,
   // `satisfies` rather than a type annotation: still fails the build when the generated model gains
   // or renames a field, but keeps the literal's exact types for anyone reading values off it.
 } satisfies EnvironmentResponse
+
+/**
+ * Four public providers for `social_apps`, one more than the auth screens show. `Example Organization` is
+ * managed and owns `kbtdev.org` addresses.
+ */
+export const socialAppsMock: SocialApp[] = [
+  {
+    provider: 'gitlab',
+    name: 'GitLab',
+    client_id: 'gitlab-client-id',
+    provider_id: 'gitlab-dev',
+    managed: false,
+    domains: [],
+  },
+  {
+    provider: 'openid_connect',
+    name: 'Example Organization',
+    client_id: 'example-client-id',
+    provider_id: 'example-org',
+    managed: true,
+    domains: ['kbtdev.org'],
+  },
+  {
+    provider: 'google',
+    name: 'Google',
+    client_id: 'google-client-id',
+    provider_id: 'google',
+    managed: false,
+    domains: [],
+  },
+  {
+    provider: 'microsoft',
+    name: 'Microsoft',
+    client_id: 'microsoft-client-id',
+    provider_id: 'microsoft',
+    managed: false,
+    domains: [],
+  },
+]
 
 /**
  * Mock API for environment config using Orval-generated handler with production-like data.
@@ -454,7 +495,27 @@ export const environmentResponse = {
  * {@link environmentResponse}'s copy of it first.
  */
 export const makeEnvironmentMock = (override?: Partial<EnvironmentResponse>) =>
-  getApiV2EnvironmentRetrieveMockHandler({ ...environmentResponse, ...override })
+  getEnvironmentRetrieveMockHandler({ ...environmentResponse, ...override })
+
+export const makeAuthConfigurationMock = (
+  authConfiguration: Partial<AuthConfiguration>,
+  override?: Partial<EnvironmentResponse>,
+) =>
+  makeEnvironmentMock({
+    ...override,
+    auth_configuration: { ...environmentResponse.auth_configuration, ...authConfiguration },
+  })
+
+/**
+ * A `/environment` that fails every time, for screens that have to cope without it. The URL pattern is the
+ * generated handler's, so this replaces it rather than racing it.
+ *
+ * Every time, not just once: the screen fetches twice on mount, so a single scripted failure gets followed
+ * by a success nobody asked for and the error state never renders. A story that also wants the recovery
+ * calls `getWorker().use(...)` with a working handler at the point it is ready for one.
+ */
+export const environmentServerErrorMock = () =>
+  http.get('*/api/v2/environment{/}?', () => HttpResponse.json({ detail: 'Internal server error.' }, { status: 500 }))
 
 /** The production-like defaults, registered globally in `.storybook/preview.tsx`. */
 const environmentMock = makeEnvironmentMock()

@@ -72,15 +72,8 @@ export enum KeyNames {
 export const MODAL_TYPES = {
   UPLOADING_XLS: 'uploading-xls',
   NEW_FORM: 'new-form',
-  LIBRARY_NEW_ITEM: 'library-new-item',
-  LIBRARY_TEMPLATE: 'library-template',
-  LIBRARY_COLLECTION: 'library-collection',
   LIBRARY_UPLOAD: 'library-upload',
-  ENKETO_PREVIEW: 'enketo-preview',
-  SUBMISSION: 'submission',
-  REPLACE_PROJECT: 'replace-project',
   DATA_ATTACHMENT_COLUMNS: 'data-attachment-columns',
-  MFA_MODALS: 'mfa-modals',
 }
 
 export const PROJECT_SETTINGS_CONTEXTS = Object.freeze({
@@ -179,6 +172,13 @@ export const ASSET_TYPES: AssetTypes = {
     id: AssetTypeName.collection,
     label: t('collection'),
   },
+}
+
+/** Project deployment status labels, in the default sort order. */
+export const DEPLOYMENT_STATUS_LABELS: Record<'deployed' | 'draft' | 'archived', string> = {
+  deployed: t('Deployed'),
+  draft: t('Draft'),
+  archived: t('Archived'),
 }
 
 export type AssetFileType = 'map_layer' | 'form_media'
@@ -384,6 +384,7 @@ export const META_QUESTION_TYPES = createEnum([
  */
 export const MAP_DISPLAYABLE_GEOPOINT_TYPES: AnyRowTypeName[] = [
   QuestionTypeName.geopoint,
+  QuestionTypeName['background-geopoint'],
   MetaQuestionTypeName['start-geopoint'],
 ]
 
@@ -512,8 +513,6 @@ export const MATRIX_PAIR_PROPS = {
   inChoices: 'list_name',
 }
 
-export const QUERY_LIMIT_DEFAULT = 1000
-
 export const MAX_DISPLAYED_STRING_LENGTH = Object.freeze({
   form_media: 50,
   connect_projects: 30,
@@ -625,6 +624,34 @@ export const ACTIVE_STRIPE_STATUSES = Object.freeze(['active', 'past_due', 'tria
 */
 export const USAGE_WARNING_RATIO = 0.8
 
+/*
+  Polling time intervals (all in milliseconds). Used both with react-query
+  `refetchInterval` and with manual `setTimeout` polling loops.
+*/
+
+/** Activity logs table polling, while a bulk processing job is ongoing. */
+export const ACTIVITY_LOGS_POLL_INTERVAL = 5000
+
+/** Bulk actions polling in the Single Processing route. */
+export const PROCESSING_BULK_ACTIONS_POLL_INTERVAL = 10000
+
+/** Supplement (transcript/translation) status polling. */
+export const SUPPLEMENT_STATUS_POLL_INTERVAL = 3000
+
+/** Bounds for the first (delayed) supplement status poll, based on an estimate. */
+export const SUPPLEMENT_MIN_FIRST_POLL_DELAY = 3000
+export const SUPPLEMENT_MAX_FIRST_POLL_DELAY = 30000
+
+/** Bounds for the data table bulk actions polling, based on an estimate. */
+export const BULK_ACTIONS_MIN_POLL_INTERVAL = 5000
+export const BULK_ACTIONS_MAX_POLL_INTERVAL = 30000
+
+/** Import (XLSForm upload) status polling, until the import is complete or errored. */
+export const IMPORT_STATUS_POLL_INTERVAL = 1000
+
+/** In-app help messages polling. */
+export const HELP_MESSAGES_POLL_INTERVAL = 1 * 60 * 1000
+
 // NOTE: The default export is mainly for tests
 const constants = {
   ROOT_URL,
@@ -646,16 +673,21 @@ const constants = {
   GROUP_TYPES_END,
   SCORE_ROW_TYPE,
   RANK_LEVEL_TYPE,
-  QUERY_LIMIT_DEFAULT,
   CHOICE_LISTS,
   MAX_DISPLAYED_STRING_LENGTH,
   SURVEY_DETAIL_ATTRIBUTES,
   FUNCTION_TYPE,
   USAGE_WARNING_RATIO,
+  ACTIVITY_LOGS_POLL_INTERVAL,
+  PROCESSING_BULK_ACTIONS_POLL_INTERVAL,
+  SUPPLEMENT_STATUS_POLL_INTERVAL,
+  SUPPLEMENT_MIN_FIRST_POLL_DELAY,
+  SUPPLEMENT_MAX_FIRST_POLL_DELAY,
+  BULK_ACTIONS_MIN_POLL_INTERVAL,
+  BULK_ACTIONS_MAX_POLL_INTERVAL,
+  IMPORT_STATUS_POLL_INTERVAL,
+  HELP_MESSAGES_POLL_INTERVAL,
 }
-
-export const HELP_ARTICLE_ANON_SUBMISSIONS_URL =
-  'project_sharing_settings.html#allowing-submissions-without-authentication'
 
 export const XML_VALUES_OPTION_VALUE = 'xml_values'
 

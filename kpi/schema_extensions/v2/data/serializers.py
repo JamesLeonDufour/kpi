@@ -51,12 +51,16 @@ DataResponse = inline_serializer_class(
         'meta/deprecatedID': serializers.CharField(
             required=False,
         ),
+        'meta/formVersions': serializers.CharField(
+            required=False,
+        ),
         '_xform_id_string': serializers.CharField(),
         '_uuid': serializers.CharField(),
         '_attachments': DataAttachmentsField(),
         '_status': serializers.CharField(),
         '_geolocation': GeoLocationField(),
         '_submission_time': serializers.DateTimeField(),
+        '_date_modified': serializers.DateTimeField(),
         '_validation_status': DataValidationStatusField(),
         '_submitted_by': serializers.CharField(),
         '_supplementalDetails': DataSupplementalDetailsField(required=False),
@@ -85,6 +89,7 @@ DataResponseXMLMetaSerializer = inline_serializer_class(
     fields={
         'instanceID': serializers.CharField(),
         'deprecatedID': serializers.CharField(required=False),
+        'formVersions': serializers.CharField(required=False),
     },
 )
 

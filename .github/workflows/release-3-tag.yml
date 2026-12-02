@@ -6,25 +6,32 @@ concurrency:
   cancel-in-progress: false
 
 
-# Pipeline: determine version → pull-transifex → tag → build-image → bump → [linear-release, deploy-issue] → notify
+# Pipeline: determine version → pull-transifex → tag → build-image → bump → [linear-release, deploy-issue, retarget-prs] → notify → [publish]
 on:
   workflow_dispatch:
     inputs:
-      release_branch:
-        description: 'Release branch to tag (e.g. release/2.026.27). Leave empty to auto-detect the latest.'
-        required: false
-        type: string
       force:
         description: 'Skip branch eligibility checks (for security hotfixes on older branches).'
         required: false
         type: boolean
         default: false
+      also_publish:
+        description: 'Also run the publish workflow right after tagging. Leave unchecked to delay release notes (e.g. for security fixes).'
+        required: false
+        type: boolean
+        default: false
+
+
+permissions:
+  contents: read
 
 
 jobs:
 
-  # Determine which release branch to work on.
-  # If the user provided one, use it. Otherwise, find the latest release branch.
+  resolve-actor:
+    uses: './.github/workflows/resolve-actor.yml'
+
+  # Validate the selected branch and pass it downstream.
   current-branch:
     runs-on: ubuntu-24.04
     outputs:
@@ -34,29 +41,17 @@ jobs:
       with:
         fetch-depth: 0
         fetch-tags: true
-    - name: Determine release branch
+    - name: Validate selected branch is a release branch
       id: branch
       env:
-        INPUT_BRANCH: ${{ inputs.release_branch }}
+        REF_NAME: ${{ github.ref_name }}
       run: |
         set -xe
-        if [[ -n "$INPUT_BRANCH" ]]; then
-          # Validate that the branch exists
-          if ! git show-branch "origin/$INPUT_BRANCH" &>/dev/null; then
-            echo "::error::Branch '$INPUT_BRANCH' does not exist."
-            exit 1
-          fi
-          echo "current_branch=$INPUT_BRANCH" >> "$GITHUB_OUTPUT"
-        else
-          # Auto-detect: find the latest release branch (the one whose next is main)
-          # Use the same logic as find_releases.sh but just find the latest
-          LATEST=$(git branch -r --list 'origin/release/*' | sed 's|origin/||' | sort -V | tail -1 | xargs)
-          if [[ -z "$LATEST" ]]; then
-            echo "::error::No release branches found."
-            exit 1
-          fi
-          echo "current_branch=$LATEST" >> "$GITHUB_OUTPUT"
+        if [[ "$REF_NAME" != release/* ]]; then
+          echo "::error::This workflow must be run from a release branch (e.g. release/2.026.27). You selected '$REF_NAME'. Please re-run and pick the correct branch in the 'Use workflow from' dropdown."
+          exit 1
         fi
+        echo "current_branch=$REF_NAME" >> "$GITHUB_OUTPUT"
 
 
   version:
@@ -188,6 +183,7 @@ jobs:
   # Regenerate changelog with all tags known (authoritative, replaces stabilize draft).
   changelog:
     needs:
+      - pull-transifex
       - version
       - validate
     if: ${{ !cancelled() && !failure() }}
@@ -415,6 +411,37 @@ jobs:
         fi
 
 
+  # The previous release branch retires once this one gets its first (minor)
+  # tag, so move its open PRs here. Patch tags skip this, so hotfix PRs open on
+  # several branches at once stay where they are.
+  retarget-prs:
+    runs-on: ubuntu-24.04
+    needs:
+      - version
+      - bump
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.current_patch == needs.version.outputs.current_minor }}
+    permissions:
+      pull-requests: write
+    steps:
+    - uses: actions/checkout@v7
+    - name: Retarget open PRs from the previous release branch
+      env:
+        PREV_BRANCH: ${{ needs.version.outputs.prev_branch }}
+        CURRENT_BRANCH: ${{ needs.version.outputs.current_branch }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -xe
+        PRS=$(gh pr list --base "$PREV_BRANCH" --state open --limit 1000 --json number --jq '.[].number')
+        if [[ -z "$PRS" ]]; then
+          echo "::notice::No open PRs targeting $PREV_BRANCH"
+          exit 0
+        fi
+        echo "$PRS" | while read -r pr; do
+          echo "Retargeting PR #$pr to $CURRENT_BRANCH"
+          gh pr edit "$pr" --base "$CURRENT_BRANCH"
+        done
+
+
   linear-release:
     runs-on: ubuntu-24.04
     needs:
@@ -431,13 +458,14 @@ jobs:
     # Final sync from prev_patch catches any unreleased commits from the prev
     # branch that were merged forward (the stabilize workflow uses branch tip
     # which excludes these).
-    - uses: linear/linear-release-action@17b8c24f8ceb2b98cabaf1965ff83c55dd596fac # v.0.15.1
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
       with:
         access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
         release_version: ${{ needs.version.outputs.current_patch }}
+        name: ${{ needs.version.outputs.current_patch }}
         base_ref: ${{ needs.version.outputs.prev_patch }}
 
-    - uses: linear/linear-release-action@17b8c24f8ceb2b98cabaf1965ff83c55dd596fac # v.0.15.1
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
       with:
         access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
         command: update
@@ -526,8 +554,9 @@ jobs:
         BODY="${BODY//\$VERSION/$VERSION}"
 
         {
-          echo "body<<EOF"
-          echo "${BODY}EOF"
+          echo 'body<<EOF'
+          echo "${BODY}"
+          echo EOF
         } >> "$GITHUB_OUTPUT"
 
     - name: Upsert Linear deployment issue
@@ -555,8 +584,23 @@ jobs:
       content: ":package: `${{ needs.version.outputs.current_patch }}` tagged, built and pushed to Docker Hub. `kobo-docker` and `kobo-install` bumped. @*sysadmin*: please deploy ${{ needs.deploy-issue.outputs.issue-identifier }}"
 
 
+  # Optionally publish right away instead of running the publish workflow separately.
+  publish:
+    needs:
+      - version
+      - notify
+    if: ${{ !cancelled() && !failure() && inputs.also_publish }}
+    permissions:
+      contents: write   # needed by the publish workflow to create the kpi GitHub release
+    secrets: inherit
+    uses: './.github/workflows/release-4-publish.yml'
+    with:
+      tag: ${{ needs.version.outputs.current_patch }}
+
+
   on-failure:
     needs:
+      - resolve-actor
       - version
       - validate
       - pull-transifex
@@ -566,9 +610,10 @@ jobs:
       - bump
       - linear-release
       - deploy-issue
-    if: ${{ !cancelled() && failure() }}
+      - retarget-prs
+    if: ${{ !cancelled() && (needs.version.result == 'failure' || needs.validate.result == 'failure' || needs.pull-transifex.result == 'failure' || needs.tag.result == 'failure' || needs.changelog.result == 'failure' || needs.build-image.result == 'failure' || needs.bump.result == 'failure' || needs.linear-release.result == 'failure' || needs.deploy-issue.result == 'failure' || needs.retarget-prs.result == 'failure') }}
     secrets: inherit
     uses: './.github/workflows/zulip.yml'
     with:
       topic: "${{ needs.version.outputs.current_minor }} release"
-      content: ":warning: [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) release pipeline failed for `${{ needs.version.outputs.current_patch }}`. @*devs* please investigate."
+      content: ":warning: [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) release pipeline failed for `${{ needs.version.outputs.current_patch }}`. ${{ needs.resolve-actor.outputs.mention || '@*devs*' }} please investigate."

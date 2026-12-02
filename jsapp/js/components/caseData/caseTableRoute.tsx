@@ -6,7 +6,7 @@ import type { FailResponse } from '#/dataInterface'
 import { ROUTES } from '#/router/routerConstants'
 import { notify } from '#/utils'
 import styles from './caseData.module.scss'
-import sessionStore from '#/stores/session'
+import profileStore from '#/stores/profile'
 import {
   type CaseEvent,
   type CaseLink,
@@ -334,7 +334,7 @@ export default function CaseTableRoute() {
   }
 
   const columnNames = table.columns.map((c) => c.name)
-  const currentUsername = 'username' in sessionStore.currentAccount ? sessionStore.currentAccount.username : ''
+  const currentUsername = 'username' in profileStore.currentAccount ? profileStore.currentAccount.username : ''
   const isOwner = !table.owner_username || table.owner_username === currentUsername
 
   return (

@@ -10,16 +10,17 @@
 import React from 'react'
 
 import alertify from 'alertifyjs'
-import escape from 'lodash.escape'
+import { escape } from 'lodash-es'
 import toast from 'react-hot-toast'
 import { PERMISSIONS_CODENAMES } from '#/components/permissions/permConstants'
 import pageState from '#/pageState.store'
-import sessionStore from '#/stores/session'
+import profileStore from '#/stores/profile'
 import { actions } from './actions'
 import { renderJSXMessage } from './alertify'
 import assetUtils from './assetUtils'
 import { openAssetTagsModal } from './components/AssetTagsModal'
 import myLibraryStore from './components/library/myLibraryStore'
+import { openLibraryAssetModal } from './components/modalForms/openLibraryAssetModal'
 import { openSharingModal } from './components/permissions/openSharingModal'
 import { userCan } from './components/permissions/utils'
 import { ASSET_TYPES, MODAL_TYPES } from './constants'
@@ -285,6 +286,7 @@ export function cloneAssetAsSurvey(sourceUid: string) {
   pageState.showModal({
     type: MODAL_TYPES.NEW_FORM,
     initialTemplateUid: sourceUid,
+    disableBackdropClose: true,
   })
 }
 
@@ -299,7 +301,7 @@ export function removeAssetSharing(uid: string) {
       // Only non-owners should have the asset removed from their asset list.
       // This menu option is only open to non-owners so we don't need to check again.
       const isNonOwner = true
-      actions.permissions.removeAssetPermission(uid, undefined, true, isNonOwner, sessionStore.currentAccount.username)
+      actions.permissions.removeAssetPermission(uid, undefined, true, isNonOwner, profileStore.currentAccount.username)
     },
     oncancel: () => {
       dialog.destroy()
@@ -401,11 +403,6 @@ export function manageAssetSharing(asset: AssetResponse | ProjectViewAsset) {
   openSharingModal({ asset: asset })
 }
 
-/** Opens a modal for replacing an asset using a file. */
-export function replaceAssetForm(asset: AssetResponse | ProjectViewAsset) {
-  pageState.showModal({ type: MODAL_TYPES.REPLACE_PROJECT, asset: asset })
-}
-
 /**
  * Opens a modal for modifying asset languages and translation strings. It can
  * receive `uid` and will fetch all data by itself, or be given all the data
@@ -425,18 +422,9 @@ export function modifyAssetTags(asset: AssetResponse | ProjectViewAsset) {
  * `template` and `collection`.
  */
 export function manageAssetSettings(asset: AssetResponse) {
-  let modalType
-  if (asset.asset_type === ASSET_TYPES.template.id) {
-    modalType = MODAL_TYPES.LIBRARY_TEMPLATE
-  } else if (asset.asset_type === ASSET_TYPES.collection.id) {
-    modalType = MODAL_TYPES.LIBRARY_COLLECTION
-  }
-  if (modalType) {
-    pageState.showModal({
-      type: modalType,
-      asset: asset,
-    })
-  } else {
+  if (asset.asset_type !== ASSET_TYPES.template.id && asset.asset_type !== ASSET_TYPES.collection.id) {
     throw new Error(`Unsupported asset type: ${asset.asset_type}.`)
   }
+
+  openLibraryAssetModal({ asset })
 }

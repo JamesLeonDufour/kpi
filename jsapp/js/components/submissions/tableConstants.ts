@@ -23,8 +23,26 @@ export const EXCLUDED_COLUMNS = [
   '_geolocation',
   'meta/instanceID',
   'meta/deprecatedID',
+  // Internal only: the list of form versions a submission has been through
+  'meta/formVersions',
+  '_date_modified',
   '_validation_status',
+  // The audit log, which a submission carries in its `meta` block per the ODK
+  // spec: https://getodk.github.io/xforms-spec/#metadata. The survey's own audit
+  // question is excluded by row type instead, see `EXCLUDED_ROW_TYPES`.
+  `meta/${META_QUESTION_TYPES.audit}`,
 ]
+
+/**
+ * Rows of these types never become columns, as neither carries a response: a
+ * `note` is just text on the screen, and `audit` delivers a log of how enumerators
+ * moved through the form as an attached CSV, leaving the cell a file name that no
+ * view here can open.
+ *
+ * NOTE: row types, not column keys, on purpose - nothing reserves these names, so
+ * an ordinary question called `audit` is data like any other.
+ */
+export const EXCLUDED_ROW_TYPES: AnyRowTypeName[] = [QuestionTypeName.note, META_QUESTION_TYPES.audit]
 
 /**
  * These columns go at the very end of the list of columns, in this exact order.
@@ -33,13 +51,16 @@ export const EXCLUDED_COLUMNS = [
  *
  * NOTE: this is part of the single source of truth for the order of columns,
  * see `orderColumns` in `tableUtils.ts`. Anything listed here is also treated
- * as metadata by `getMetadataColumns`, so don't add form questions.
+ * as metadata by `getMetadataColumns`, so don't add form questions. A key only
+ * counts when the form has no ordinary question by that name - nothing reserves
+ * these names, so `today` may well be somebody's own question.
  */
 export const LAST_COLUMNS_ORDER: string[] = [
   META_QUESTION_TYPES.username,
   META_QUESTION_TYPES.deviceid,
   META_QUESTION_TYPES.phonenumber,
   META_QUESTION_TYPES.today,
+  META_QUESTION_TYPES['start-geopoint'],
   // Both the current and the legacy name of the form version column
   '__version__',
   '_version_',
@@ -62,7 +83,6 @@ export const METADATA_COLUMN_LABELS: { [key: string]: string } = {
   [META_QUESTION_TYPES.username]: t('username'),
   [META_QUESTION_TYPES.deviceid]: t('device ID'),
   [META_QUESTION_TYPES.phonenumber]: t('phone number'),
-  [META_QUESTION_TYPES.audit]: t('audit'),
   [ADDITIONAL_SUBMISSION_PROPS._submitted_by]: t('Submitted by'),
   [ADDITIONAL_SUBMISSION_PROPS['meta/rootUuid']]: t('rootUuid'),
 }
@@ -72,17 +92,18 @@ export enum SortValues {
   DESCENDING = 'DESCENDING',
 }
 
-// This is the setting object name from `asset.settings`
-export const DATA_TABLE_SETTING = 'data-table'
-// These are all possible settings of the above
+// These are all possible Data Table settings, see `tableStore`
 export const DATA_TABLE_SETTINGS = Object.freeze({
-  SELECTED_COLUMNS: 'selected-columns',
+  HIDDEN_COLUMNS: 'hidden-columns',
   FROZEN_COLUMN: 'frozen-column',
   SHOW_GROUP: 'show-group-name',
   TRANSLATION: 'translation-index',
   SHOW_HXL: 'show-hxl-tags',
   SORT_BY: 'sort-by',
 })
+
+/** Part of the table width frozen columns can take before they stop staying in place. */
+export const MAX_FROZEN_WIDTH_RATIO = 0.7
 
 export const TABLE_MEDIA_TYPES = createEnum([
   QuestionTypeName.file,
@@ -99,6 +120,9 @@ CELLS_WIDTH_OVERRIDES[VALIDATION_STATUS_ID_PROP] = 125
 CELLS_WIDTH_OVERRIDES[META_QUESTION_TYPES.start] = 110
 CELLS_WIDTH_OVERRIDES[META_QUESTION_TYPES.end] = 110
 CELLS_WIDTH_OVERRIDES[ADDITIONAL_SUBMISSION_PROPS._id] = 100
+// Wide enough to show the whole UUID
+CELLS_WIDTH_OVERRIDES[ADDITIONAL_SUBMISSION_PROPS._uuid] = 280
+CELLS_WIDTH_OVERRIDES[ADDITIONAL_SUBMISSION_PROPS['meta/rootUuid']] = 310
 CELLS_WIDTH_OVERRIDES[QuestionTypeName.image] = 110
 CELLS_WIDTH_OVERRIDES[QuestionTypeName.audio] = 170
 CELLS_WIDTH_OVERRIDES[QuestionTypeName.video] = 110

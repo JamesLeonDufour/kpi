@@ -4,7 +4,13 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
+  resolve-actor:
+    uses: './.github/workflows/resolve-actor.yml'
+
   darker:
     uses: ./.github/workflows/darker.yml
 
@@ -16,6 +22,8 @@ jobs:
 
   pytest:
     uses: ./.github/workflows/pytest.yml
+    with:
+      coverage: true
 
   npm-test:
     uses: ./.github/workflows/npm-test.yml
@@ -27,6 +35,7 @@ jobs:
 
   on-failure:
     needs:
+      - resolve-actor
       - darker
       - openapi
       - pytest
@@ -45,4 +54,4 @@ jobs:
     secrets: inherit
     with:
       topic: "Github Actions (main)"
-      content: ":boom: @*devs*, [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) failed on `main` at [\"$COMMIT_TITLE\"](${{ github.event.compare }})"
+      content: ":boom: ${{ needs.resolve-actor.outputs.mention || '@*devs*' }}, [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) failed on `main` at [\"$COMMIT_TITLE\"](${{ github.event.compare }})"

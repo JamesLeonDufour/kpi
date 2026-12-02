@@ -1,5 +1,7 @@
 import base64
 import datetime
+import json
+import math
 import os
 import posixpath
 import re
@@ -7,13 +9,12 @@ import tempfile
 from collections import OrderedDict, defaultdict
 from io import BytesIO
 from os.path import split, splitext
-from typing import Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import constance
 import dateutil.parser
 import formpack
-import requests
 from django.conf import settings
 from django.contrib.postgres.indexes import BTreeIndex, HashIndex
 from django.db import models, transaction
@@ -31,9 +32,7 @@ from formpack.constants import (
 )
 from formpack.schema.fields import (
     IdCopyField,
-    NotesCopyField,
     SubmissionTimeCopyField,
-    TagsCopyField,
     ValidationStatusCopyField,
 )
 from formpack.utils.kobo_locking import get_kobo_locking_profiles
@@ -47,6 +46,7 @@ from werkzeug.http import parse_options_header
 
 from kobo.apps.audit_log.utils import get_lookback_date
 from kobo.apps.openrosa.libs.utils.common_tags import META_ROOT_UUID
+from kobo.apps.organizations.utils import get_real_owner
 from kobo.apps.reports.report_data import build_formpack
 from kobo.apps.storage_backends.base import default_kpi_private_storage
 from kobo.apps.subsequences.exceptions import SupplementMigrationInProgress
@@ -64,6 +64,7 @@ from kpi.constants import (
     PERM_VIEW_SUBMISSIONS,
 )
 from kpi.exceptions import (
+    ChoicesSizeLimitError,
     ConcurrentExportException,
     DuplicateNameException,
     XlsFormatException,
@@ -90,6 +91,7 @@ from kpi.utils.rename_xls_sheet import (
     rename_xlsx_sheet,
 )
 from kpi.utils.sluggify import is_valid_node_name
+from kpi.utils.ssrf import ssrf_safe_get
 from kpi.utils.standardize_content import standardize_content_in_place
 from kpi.utils.storage import is_filesystem_storage
 from kpi.utils.strings import to_str
@@ -270,6 +272,34 @@ class ImportTask(ImportExportTask):
             ),
         ]
 
+    def _create_assets_for_uploader(
+        self, kls: str, structure: dict[str, Any], grant_manage: bool
+    ) -> Asset:
+        """
+        Create imported assets and, when ownership was transferred to the
+        organization owner, grant the uploader manage rights atomically
+        (mirrors `AssetSerializer.create`).
+        """
+        with transaction.atomic():
+            obj = create_assets(kls, structure)
+            if grant_manage:
+                # `create_assets` may build a collection with children (library
+                # sheet), so grant on the whole tree.
+                self._grant_manage_to_uploader(obj)
+        return obj
+
+    def _grant_manage_to_uploader(self, obj: Asset) -> None:
+        """
+        Grant the uploader manage rights on an imported asset and, for a
+        collection, on each of its children. Collections only pass view/change
+        down (`HERITABLE_PERMISSIONS`), so manage must be granted per asset, as
+        the API does for each asset it creates.
+        """
+        obj.assign_perm(self.user, PERM_MANAGE_ASSET)
+        if obj.asset_type == ASSET_TYPE_COLLECTION:
+            for child in obj.children.all():
+                child.assign_perm(self.user, PERM_MANAGE_ASSET)
+
     def _run_task(self, messages):
         self.status = ImportExportStatusChoices.PROCESSING
         self.save(update_fields=['status'])
@@ -304,7 +334,7 @@ class ImportTask(ImportExportTask):
             # TODO: merge with `url` handling above; currently kept separate
             # because `_load_assets_from_url()` uses complex logic to deal with
             # multiple XLS files in a directory structure within a ZIP archive
-            response = requests.get(self.data['single_xls_url'])
+            response = ssrf_safe_get(self.data['single_xls_url'])
             response.raise_for_status()
             encoded_xls = to_str(base64.b64encode(response.content))
 
@@ -345,13 +375,19 @@ class ImportTask(ImportExportTask):
     def _load_assets_from_url(self, url, messages, **kwargs):
         destination = kwargs.get('destination', False)
         has_necessary_perm = kwargs.get('has_necessary_perm', False)
-        req = requests.get(url, allow_redirects=True)
+        req = ssrf_safe_get(url)
         fif = HttpContentParse(request=req).parse()
         fif.remove_invalid_assets()
         fif.remove_empty_collections()
 
-        destination_collection = destination \
-            if destination.asset_type == ASSET_TYPE_COLLECTION else False
+        destination_collection = (
+            destination
+            if destination and destination.asset_type == ASSET_TYPE_COLLECTION
+            else False
+        )
+        destination_asset = (
+            destination if destination and not destination_collection else False
+        )
 
         if destination_collection and not has_necessary_perm:
             # redundant check
@@ -359,59 +395,98 @@ class ImportTask(ImportExportTask):
                 'user cannot load assets into this collection'
             )
 
-        collections_to_assign = []
+        # Uploads without a destination transfer ownership to the org owner
+        # (mirrors `AssetSerializer.create`); destination imports are untouched.
+        real_owner = get_real_owner(self.user)
+        transfer = real_owner != self.user and not destination
+
+        # Pre-validate folder hierarchy before beginning transaction
         for item in fif._parsed:
-            extra_args = {
-                'owner': self.user,
-                'name': item._name_base,
-            }
+            if item.parent and item.parent not in fif._parsed:
+                raise ValueError(t('The archive contains an invalid folder hierarchy.'))
 
-            if item.get_type() == 'collection':
-                # FIXME: seems to allow importing nested collections, even
-                # though uploading from a file does not (`_parse_b64_upload()`
-                # raises `NotImplementedError`)
-                item._orm = create_assets(item.get_type(), extra_args)
-            elif item.get_type() == 'asset':
-                try:
-                    kontent = xlsx_to_dict(item.readable)
-                except InvalidFileException:
-                    kontent = xls_to_dict(item.readable)
-                self._ensure_valid_node_names(kontent)
-                self._ensure_translated_columns(kontent)
+        updated_records = []
+        with transaction.atomic():
+            for item in fif._parsed:
+                extra_args = {
+                    'owner': self.user if destination else real_owner,
+                    'name': item._name_base,
+                    'created_by': self.user.username,
+                    'last_modified_by': self.user.username,
+                }
+                if transfer:
+                    extra_args['is_excluded_from_projects_list'] = True
+                # Collections only pass view/change down, so grant manage on every
+                # created asset (like the API does). Explicit grants survive the
+                # later parent assignment, which only recalculates inherited perms.
+                grant_manage = transfer
 
-                if not destination:
-                    extra_args['content'] = _strip_header_keys(kontent)
-                    item._orm = create_assets(item.get_type(), extra_args)
-                else:
-                    # The below is copied from `_parse_b64_upload` pretty much as is
-                    # TODO: review and test carefully
-                    asset = destination
-                    # Derive `translations` from the file so `Asset.save()`
-                    # does not restore languages removed from it (DEV-2657)
-                    standardize_content_in_place(kontent)
-                    asset.content = kontent
-                    asset.save()
-                    messages['updated'].append({
-                            'uid': asset.uid,
-                            'kind': 'asset',
-                            'owner__username': self.user.username,
-                        }
+                if item.get_type() == 'collection':
+                    # FIXME: seems to allow importing nested collections, even
+                    # though uploading from a file does not (`_parse_b64_upload()`
+                    # raises `NotImplementedError`)
+                    item._orm = self._create_assets_for_uploader(
+                        item.get_type(), extra_args, grant_manage=grant_manage
+                    )
+                elif item.get_type() == 'asset':
+                    try:
+                        kontent = xlsx_to_dict(item.readable)
+                    except InvalidFileException:
+                        kontent = xls_to_dict(item.readable)
+                    self._ensure_valid_node_names(kontent)
+                    self._ensure_translated_columns(kontent)
+                    self._ensure_choices_size(kontent)
+
+                    if not destination_asset:
+                        extra_args['content'] = _strip_header_keys(kontent)
+                        item._orm = self._create_assets_for_uploader(
+                            item.get_type(), extra_args, grant_manage=grant_manage
+                        )
+                    else:
+                        # The below is copied from `_parse_b64_upload` pretty much as is
+                        # TODO: review and test carefully
+                        asset = destination_asset
+                        # Derive `translations` from the file so `Asset.save()`
+                        # does not restore languages removed from it (DEV-2657)
+                        standardize_content_in_place(kontent)
+                        asset.content = kontent
+                        asset.save()
+                        item._orm = asset
+                        updated_records.append(
+                            {
+                                'uid': asset.uid,
+                                'kind': 'asset',
+                                'owner__username': self.user.username,
+                            }
+                        )
+
+            collections_to_assign = []
+            for item in fif._parsed:
+                if item.parent and item._orm != destination_asset:
+                    parent_orm = getattr(item.parent, '_orm', None)
+                    if not parent_orm:
+                        raise ValueError(
+                            t('The archive contains an invalid folder hierarchy.')
+                        )
+                    collections_to_assign.append(
+                        [
+                            item._orm,
+                            parent_orm,
+                        ]
+                    )
+                elif destination_collection:
+                    collections_to_assign.append(
+                        [
+                            item._orm,
+                            destination_collection,
+                        ]
                     )
 
-            if item.parent:
-                collections_to_assign.append([
-                    item._orm,
-                    item.parent._orm,
-                ])
-            elif destination_collection:
-                collections_to_assign.append([
-                    item._orm,
-                    destination_collection,
-                ])
+            for orm_obj, parent_item in collections_to_assign:
+                orm_obj.parent = parent_item
+                orm_obj.save()
 
-        for (orm_obj, parent_item) in collections_to_assign:
-            orm_obj.parent = parent_item
-            orm_obj.save()
+        messages['updated'].extend(updated_records)
 
     @staticmethod
     def _ensure_translated_columns(survey_dict):
@@ -423,7 +498,7 @@ class ImportTask(ImportExportTask):
         `formpack.utils.expand_content._get_special_survey_cols()`.
         """
         uniq_cols = OrderedDict()
-        for sheet in ('survey', 'choices', 'library'):
+        for sheet in ('survey', 'choices', 'library', 'external_choices'):
             for row in survey_dict.get(sheet, []):
                 uniq_cols.update(OrderedDict.fromkeys(row.keys()))
 
@@ -482,6 +557,34 @@ class ImportTask(ImportExportTask):
                 raise DuplicateNameException(f'Duplicate node name: {name}')
             names.add(name)
 
+    @staticmethod
+    def _ensure_choices_size(survey_dict):
+        """
+        Block importing an XLSForm whose `choices` sheet exceeds the maximum
+        allowed size limit.
+        """
+        choices = survey_dict.get('choices')
+        if not choices:
+            return
+
+        choices_size = len(json.dumps(choices, ensure_ascii=False).encode('utf-8'))
+        max_size = settings.MAX_CHOICES_SIZE_BYTES
+        if choices_size > max_size:
+            max_size_kb = math.ceil(max_size / 1024)
+            choices_size_kb = math.ceil(choices_size / 1024)
+            if choices_size_kb <= max_size_kb:
+                choices_size_kb = max_size_kb + 1
+            message = t(
+                'The choices sheet is too large ({choices_size_kb} KB). '
+                'The maximum allowed size is {max_size_kb} KB. '
+                'Please use external choice lists instead: {support_url}'
+            ).format(
+                choices_size_kb=choices_size_kb,
+                max_size_kb=max_size_kb,
+                support_url='https://support.kobotoolbox.org/external_file.html',
+            )
+            raise ChoicesSizeLimitError(message)
+
     def _parse_b64_upload(self, base64_encoded_upload, messages, **kwargs):
         filename = kwargs.get('filename', False)
         desired_type = kwargs.get('desired_type')
@@ -494,6 +597,7 @@ class ImportTask(ImportExportTask):
         survey_dict = _b64_xls_to_dict(base64_encoded_upload)
         self._ensure_valid_node_names(survey_dict)
         self._ensure_translated_columns(survey_dict)
+        self._ensure_choices_size(survey_dict)
         survey_dict_keys = survey_dict.keys()
 
         destination = kwargs.get('destination', False)
@@ -513,16 +617,31 @@ class ImportTask(ImportExportTask):
                                  ' form list')
             if destination:
                 raise SyntaxError('libraries cannot be imported into assets')
-            collection = _load_library_content({
+            real_owner = get_real_owner(self.user)
+            structure = {
                 'content': survey_dict,
-                'owner': self.user,
-                'name': filename
-            })
-            messages['created'].append({
-                'uid': collection.uid,
-                'kind': 'collection',
-                'owner__username': self.user.username,
-            })
+                'owner': real_owner,
+                'name': filename,
+                'created_by': self.user.username,
+                'last_modified_by': self.user.username,
+            }
+            if real_owner != self.user:
+                # Create the collection and grant the uploader manage rights on
+                # it and its children atomically (mirrors
+                # `AssetSerializer.create`).
+                structure['is_excluded_from_projects_list'] = True
+                with transaction.atomic():
+                    collection = _load_library_content(structure)
+                    self._grant_manage_to_uploader(collection)
+            else:
+                collection = _load_library_content(structure)
+            messages['created'].append(
+                {
+                    'uid': collection.uid,
+                    'kind': 'collection',
+                    'owner__username': collection.owner.username,
+                }
+            )
         elif 'survey' in survey_dict_keys:
 
             if not destination:
@@ -539,12 +658,24 @@ class ImportTask(ImportExportTask):
                     _append_kobo_locking_profiles(
                         base64_encoded_upload, survey_dict
                     )
-                asset = Asset.objects.create(
-                    owner=self.user,
-                    content=survey_dict,
-                    asset_type=asset_type,
-                    summary={'filename': filename},
-                )
+                real_owner = get_real_owner(self.user)
+                create_kwargs = {
+                    'owner': real_owner,
+                    'content': survey_dict,
+                    'asset_type': asset_type,
+                    'summary': {'filename': filename},
+                    'created_by': self.user.username,
+                    'last_modified_by': self.user.username,
+                }
+                if real_owner != self.user:
+                    # Create the asset and grant the uploader manage rights
+                    # atomically (mirrors `AssetSerializer.create`).
+                    create_kwargs['is_excluded_from_projects_list'] = True
+                    with transaction.atomic():
+                        asset = Asset.objects.create(**create_kwargs)
+                        asset.assign_perm(self.user, PERM_MANAGE_ASSET)
+                else:
+                    asset = Asset.objects.create(**create_kwargs)
                 msg_key = 'created'
             else:
                 asset = destination
@@ -577,12 +708,14 @@ class ImportTask(ImportExportTask):
                     }
                 )
 
-            messages[msg_key].append({
-                'uid': asset.uid,
-                'summary': asset.summary,
-                'kind': 'asset',
-                'owner__username': self.user.username,
-            })
+            messages[msg_key].append(
+                {
+                    'uid': asset.uid,
+                    'summary': asset.summary,
+                    'kind': 'asset',
+                    'owner__username': asset.owner.username,
+                }
+            )
         else:
             raise SyntaxError('xls upload must have one of these sheets: {}'
                               .format('survey, library'))
@@ -871,14 +1004,12 @@ class SubmissionExportTaskBase(ImportExportTask):
         '_uuid',
         SubmissionTimeCopyField,
         ValidationStatusCopyField,
-        NotesCopyField,
         # '_status' is always 'submitted_via_web' unless the submission was
         # made via KoBoCAT's bulk-submission-form; in that case, it's 'zip':
         # https://github.com/kobotoolbox/kobocat/blob/78133d519f7b7674636c871e3ba5670cd64a7227/onadata/apps/logger/import_tools.py#L67
         '_status',
         '_submitted_by',
         '__version__',
-        TagsCopyField,
         META_ROOT_UUID,
     )
 

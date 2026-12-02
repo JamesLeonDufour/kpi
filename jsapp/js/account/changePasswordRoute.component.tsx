@@ -9,8 +9,9 @@ import Avatar from '#/components/common/avatar'
 import Button from '#/components/common/button'
 import { withRouter } from '#/router/legacy'
 import type { WithRouterProps } from '#/router/legacy'
-import sessionStore from '#/stores/session'
+import profileStore from '#/stores/profile'
 import styles from './changePasswordRoute.module.scss'
+import { ACCOUNT_ROUTES } from './routes.constants'
 import UpdatePasswordForm from './security/password/updatePasswordForm.component'
 
 bem.AccountSettings = makeBem(null, 'account-settings')
@@ -24,12 +25,16 @@ const ChangePasswordRoute = class ChangePassword extends React.Component<WithRou
     this.props.router.navigate(-1)
   }
 
+  onPasswordUpdated() {
+    this.props.router.navigate(ACCOUNT_ROUTES.SECURITY)
+  }
+
   render() {
-    if (!sessionStore.isLoggedIn) {
+    if (!profileStore.isLoggedIn) {
       return null
     }
 
-    const accountName = sessionStore.currentAccount.username
+    const accountName = profileStore.currentAccount.username
 
     return (
       <DocumentTitle title={`${accountName} | KoboToolbox`}>
@@ -44,7 +49,7 @@ const ChangePasswordRoute = class ChangePassword extends React.Component<WithRou
             </bem.AccountSettings__item>
 
             <div className={styles.fieldsWrapper}>
-              <UpdatePasswordForm />
+              <UpdatePasswordForm onSuccess={this.onPasswordUpdated.bind(this)} />
             </div>
           </bem.AccountSettings__item>
         </bem.AccountSettings>

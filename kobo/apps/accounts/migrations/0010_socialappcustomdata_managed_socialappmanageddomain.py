@@ -10,6 +10,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('accounts', '0009_alter_socialappcustomdata_is_public'),
+        ('constance', '0003_drop_pickle'),
     ]
 
     operations = [

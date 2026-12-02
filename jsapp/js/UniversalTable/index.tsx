@@ -13,7 +13,7 @@ export interface Pagination {
 }
 
 export interface PaginatedListResponseData<Datum = never> {
-  count: number
+  count: number | 'many' | 'unknown'
   /** @nullable */
   next?: string | null
   /** @nullable */
@@ -60,6 +60,8 @@ interface UniversalTableProps<Datum, TError = Error | ErrorDetail> {
    * Internally results in CSS property `max-height` being set on the container element, so you can pass any valid value.
    */
   maxHeight?: number | string
+  /** To display contextual empty message when zero rows. See `UniversalTableCore` for the fallback and timing. */
+  emptyMessage?: React.ReactNode
   /** Used to inject infinite scroll observers or footer info into the table. */
   bottomContent?: React.ReactNode
   /**
@@ -108,13 +110,15 @@ export default function UniversalTable<Datum, TError = Error>({
   queryResult,
   setPagination,
   maxHeight,
+  emptyMessage,
   bottomContent,
   spinnerVisibility = 'fetching',
 }: UniversalTableProps<Datum, TError>) {
-  const availablePages = useMemo(
-    () => (queryResult.data?.status === 200 ? Math.ceil(queryResult.data?.data?.count / pagination.limit) : 0),
-    [pagination.limit, queryResult.data?.status, (queryResult.data?.data as PaginatedListResponseData<Datum>)?.count],
-  )
+  const availablePages = useMemo(() => {
+    const count = queryResult.data?.status === 200 ? queryResult.data?.data?.count : undefined
+    // 'many'/'unknown' counts get a page count in DEV-2630
+    return typeof count === 'number' ? Math.ceil(count / pagination.limit) : 0
+  }, [pagination.limit, queryResult.data?.status, (queryResult.data?.data as PaginatedListResponseData<Datum>)?.count])
 
   const currentPageIndex = useMemo(() => Math.ceil(pagination.start / pagination.limit), [pagination])
 
@@ -128,6 +132,7 @@ export default function UniversalTable<Datum, TError = Error>({
       data={queryResult.data?.data.results ?? []}
       isSpinnerVisible={isSpinnerVisible}
       maxHeight={maxHeight}
+      emptyMessage={emptyMessage}
       bottomContent={bottomContent}
       pageIndex={currentPageIndex}
       pageCount={availablePages}

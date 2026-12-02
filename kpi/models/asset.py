@@ -66,6 +66,7 @@ from kpi.models.asset_user_partial_permission import AssetUserPartialPermission
 from kpi.models.asset_version import AssetVersion
 from kpi.utils.asset_content_analyzer import AssetContentAnalyzer
 from kpi.utils.autoname import HandleDuplicatesOptions
+from kpi.utils.django_orm_helper import OrderCustomCharField
 from kpi.utils.hash import calculate_content_hash
 from kpi.utils.object_permission import (
     get_cached_code_names,
@@ -89,6 +90,14 @@ class AssetDeploymentStatus(models.TextChoices):
     ARCHIVED = 'archived', 'Archived'
     DEPLOYED = 'deployed', 'Deployed'
     DRAFT = 'draft', 'Draft'
+
+    @classmethod
+    def default_order(cls) -> list[str]:
+        """
+        Order of the statuses in the default sort of project lists
+        """
+
+        return [cls.DEPLOYED.value, cls.DRAFT.value, cls.ARCHIVED.value]
 
 
 class AssetSetting:
@@ -288,6 +297,20 @@ class Asset(
             #  `_deployment_data__backend_response__formid` but not used anymore.
             BTreeIndex(
                 F('_deployment_data__formid'), name='deployment_data__formid_idx'
+            ),
+            # Matches the default sort of `AssetOrderingFilter`, so that project
+            # views can read their first page without sorting every survey.
+            BTreeIndex(
+                OrderCustomCharField(
+                    '_deployment_status', AssetDeploymentStatus.default_order()
+                ),
+                F('date_modified').desc(),
+                F('id'),
+                condition=Q(asset_type=ASSET_TYPE_SURVEY, pending_delete=False),
+                name='asset_survey_default_order_idx',
+            ),
+            BTreeIndex(
+                fields=['-date_created', 'id'], name='asset_date_created_id_idx'
             ),
         ]
 
@@ -600,12 +623,21 @@ class Asset(
         cached_xpaths = cache.get(cache_key)
 
         if cached_xpaths is not None:
+            # Memoize the hit too, otherwise every call on this instance pays a
+            # Redis round-trip and the query behind
+            # `latest_deployed_version_uid`
+            setattr(self, '_all_attachment_xpaths', cached_xpaths)
             return cached_xpaths
         elif only_cached_data:
             return None
 
-        # return deployed versions first
-        versions = self.asset_versions.filter(deployed=True).order_by('-date_modified')
+        # See `get_attachment_xpaths_from_version_uids()` for why the content is
+        # deferred
+        versions = (
+            self.asset_versions.filter(deployed=True)
+            .defer('version_content')
+            .iterator()
+        )
         xpaths = set()
         for version in versions:
             if xpaths_from_version := self.get_attachment_xpaths_from_version(version):
@@ -625,20 +657,30 @@ class Asset(
         """
         Get attachment xpaths from a specific version.
 
-        Results are cached in Redis for 24 hours.
+        Results are cached in Redis for 30 days, but only when a version is
+        given. A version's content never changes, so its uid alone says what
+        the entry holds and that entry can never go stale. `self.content`
+        offers no such marker: it changes on every save, and nothing
+        invalidates these keys. Reading it is also the cheap case, with no
+        `to_formpack_schema()` to pay for.
         """
 
+        cache_key = None
+
         if version:
-            content = version.to_formpack_schema()['content']
             cache_key = f'attachment_xpaths:{self.uid}:{version.uid}'
+            cached_xpaths = cache.get(cache_key)
+
+            if cached_xpaths is not None:
+                return cached_xpaths
+
+            # Read the content only once the cache has been given its chance:
+            # expanding a version's content is the expensive part of this method,
+            # and `self.content` may be a deferred field. Xpaths come from the
+            # questions alone, so there is no need to pay for the choices
+            content = version.to_formpack_schema(include_choices=False)['content']
         else:
             content = self.content
-            cache_key = f'attachment_xpaths:{self.uid}:no-version'
-
-        cached_xpaths = cache.get(cache_key)
-
-        if cached_xpaths is not None:
-            return cached_xpaths
 
         survey = content['survey']
 
@@ -660,18 +702,54 @@ class Asset(
 
             return xpaths
 
-        if xpaths := _get_xpaths(survey):
-            return xpaths
-
-        # Inject missing `$xpath` properties
-        self._insert_xpath(content)
-
         xpaths_list = _get_xpaths(survey)
 
+        if xpaths_list is None:
+            # Versions predating the NLP feature carry no `$xpath`. Inject the
+            # missing properties and read them again. An empty list needs no
+            # such treatment: a survey without a single question that takes an
+            # attachment has no xpath to offer either way
+            self._insert_xpath(content)
+            xpaths_list = _get_xpaths(survey)
+
         # Store in Redis cache
-        cache.set(cache_key, xpaths_list, timeout=settings.ATTACHMENT_XPATHS_CACHE_TTL)
+        if cache_key:
+            cache.set(
+                cache_key,
+                xpaths_list,
+                timeout=settings.ATTACHMENT_XPATHS_VERSION_CACHE_TTL,
+            )
 
         return xpaths_list
+
+    def get_attachment_xpaths_from_version_uids(self, version_uids: list[str]) -> list:
+        """
+        Get the attachment xpaths of several form versions, merged.
+
+        Takes uids, where `get_attachment_xpaths_from_version()` takes an
+        `AssetVersion` and holds the per-version Redis cache both share.
+
+        Versions are merged, never superseded: a question renamed between two
+        of them lives at both xpaths, and keeping only the newest is what makes
+        an attachment collected under the older name unreachable.
+        """
+
+        # A `version_content` weighs several megabytes on a large form, and
+        # `iterator()` alone still fetches rows by chunks of 2000, i.e. every
+        # version at once. Deferring the content keeps the rows small, and
+        # `get_attachment_xpaths_from_version()` loads a content only when the
+        # version misses the Redis cache, one version at a time
+        versions = (
+            self.asset_versions.filter(uid__in=version_uids, deployed=True)
+            .defer('version_content')
+            .iterator()
+        )
+
+        xpaths = set()
+        for version in versions:
+            xpaths.update(self.get_attachment_xpaths_from_version(version) or [])
+
+        return list(xpaths)
 
     def get_filters_for_partial_perm(
         self, user_id: int, perm: str = PERM_VIEW_SUBMISSIONS
@@ -946,6 +1024,7 @@ class Asset(
         self.content = av.version_content
         self.save()
 
+    @transaction.atomic
     def save(
         self,
         force_insert=False,
@@ -956,6 +1035,11 @@ class Asset(
         *args,
         **kwargs,
     ):
+        # Deploying a version changes which ones the xpaths are read from, and
+        # `deploy()` ends up saving the asset. Drop the memo rather than let it
+        # outlive its answer; refilling it costs a Redis lookup at worst
+        self._all_attachment_xpaths = None
+
         is_new = self.pk is None
 
         if is_new:

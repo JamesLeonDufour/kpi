@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 from django.db import models
+from django.db.models.fields.json import KeyTransform
 from django.db.utils import IntegrityError
-from django.utils import timezone
 
 from kobo.apps.openrosa.apps.logger.models.attachment import (
     Attachment,
     AttachmentDeleteStatus,
 )
-from kobo.apps.openrosa.apps.logger.utils.attachment import (
-    bulk_update_attachment_storage_counters
-)
+from kobo.apps.openrosa.apps.logger.utils.attachment import update_delete_status
+from kobo.apps.openrosa.apps.logger.utils.counters import update_storage_counters
 from kpi.deployment_backends.kc_access.utils import kc_transaction_atomic
 from kpi.fields import KpiUidField
-from . import BaseTrash
 from ..type_aliases import UpdatedQuerySetAndCount
+from . import BaseTrash
 
 
 class AttachmentTrash(BaseTrash):
@@ -27,9 +26,24 @@ class AttachmentTrash(BaseTrash):
 
     class Meta(BaseTrash.Meta):
         verbose_name = 'attachment'
+        indexes = [
+            # Serves the admin order and `task_restarter`, which reads the due
+            # records oldest first
+            models.Index(fields=['date_created'], name='attachmenttrash_created_idx'),
+            # Serves the admin searches on a project (`metadata__asset_uid`),
+            # newest first, and their count. Without it, Postgres walks the
+            # index on `date_created` and filters the JSON key row by row
+            models.Index(
+                KeyTransform('asset_uid', 'metadata'),
+                'date_created',
+                name='attachmenttrash_asset_idx',
+            ),
+        ]
+
+    retention_setting = 'ATTACHMENT_TRASH_RETENTION'
 
     def __str__(self) -> str:
-        return f'{self.attachment} - {self.periodic_task.clocked.clocked_time}'
+        return f'{self.attachment} - {self.scheduled_time}'
 
     @property
     def attachment(self):
@@ -61,33 +75,24 @@ class AttachmentTrash(BaseTrash):
         **kwargs
     ) -> UpdatedQuerySetAndCount:
         """
-        Toggle statuses of attachments based on their `uid`.
+        Toggle statuses of attachments based on their `uid`, and update the
+        storage counters of their projects.
+
+        See `update_delete_status()` for why only the attachments changed by
+        this call are counted.
         """
-        if not active:
-            current_delete_status = None
-            new_delete_status = AttachmentDeleteStatus.PENDING_DELETE
-            subtract = True
+        if active:
+            from_status, to_status = AttachmentDeleteStatus.PENDING_DELETE, None
         else:
-            current_delete_status = AttachmentDeleteStatus.PENDING_DELETE
-            new_delete_status = None
-            subtract = False
+            from_status, to_status = None, AttachmentDeleteStatus.PENDING_DELETE
 
         queryset = Attachment.all_objects.filter(
-            uid__in=object_identifiers,
-            delete_status=current_delete_status
+            uid__in=object_identifiers, delete_status=from_status
         )
-
         with kc_transaction_atomic():
-            updated = queryset.update(
-                delete_status=new_delete_status,
-                date_modified=timezone.now(),
+            updated, storage_bytes_by_xform_id = update_delete_status(
+                object_identifiers, from_status=from_status, to_status=to_status
             )
-            # We defer storage counter updates to run at the end of the
-            # transaction block to avoid holding row-level locks for the
-            # full duration of the transaction. This helps reduce contention
-            # when multiple attachments are being trashed or restored
-            # concurrently by different users.
-            bulk_update_attachment_storage_counters(
-                object_identifiers, subtract=subtract
-            )
+            update_storage_counters(storage_bytes_by_xform_id)
+
         return queryset, updated

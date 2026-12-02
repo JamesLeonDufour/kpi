@@ -4,6 +4,7 @@ name: 'CD: publish'
 # Pipeline: validate tag → fetch changelog → [kpi, kobo-docker, kobo-install] → linear → notify
 on:
   workflow_dispatch:
+  workflow_call:
     inputs:
       tag:
         description: 'The release tag to announce (e.g. 2.026.27a)'
@@ -11,30 +12,50 @@ on:
         type: string
 
 
+permissions:
+  contents: read
+
+
 jobs:
 
-  # Validate that the tag actually exists and derive the release branch from it.
+  resolve-actor:
+    uses: './.github/workflows/resolve-actor.yml'
+
+  # Resolve the tag (selected in the 'Use workflow from' dropdown, or passed by
+  # the tag workflow) and its release branch.
   current-branch:
     runs-on: ubuntu-24.04
     outputs:
       current_branch: ${{ steps.branch.outputs.current_branch }}
+      tag: ${{ steps.branch.outputs.tag }}
     steps:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         fetch-tags: true
-    - name: Validate tag and derive release branch
+    - name: Validate selected tag
       id: branch
       env:
-        TAG: ${{ inputs.tag }}
+        INPUT_TAG: ${{ inputs.tag }}
+        REF_NAME: ${{ github.ref_name }}
+        REF_TYPE: ${{ github.ref_type }}
       run: |
         set -xe
+        TAG="$INPUT_TAG"
+        if [[ -z "$TAG" ]]; then
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::This workflow must be run from a release tag (e.g. 2.026.27a). You selected branch '$REF_NAME'. Please re-run and pick the tag in the 'Use workflow from' dropdown."
+            exit 1
+          fi
+          TAG="$REF_NAME"
+        fi
         if ! git rev-parse "refs/tags/$TAG" &>/dev/null; then
           echo "::error::Tag '$TAG' does not exist."
           exit 1
         fi
         MINOR=$(echo "$TAG" | grep -oP '^\d+\.\d+\.\d+')
         echo "current_branch=release/$MINOR" >> "$GITHUB_OUTPUT"
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
 
   version:
@@ -51,6 +72,7 @@ jobs:
   changelog:
     runs-on: ubuntu-24.04
     needs:
+      - current-branch
       - version
     outputs:
       body: ${{ steps.changelog.outputs.body }}
@@ -63,7 +85,7 @@ jobs:
     - name: Fetch changelog from branch
       id: changelog
       env:
-        VERSION: ${{ inputs.tag }}
+        VERSION: ${{ needs.current-branch.outputs.tag }}
       run: |
         CHANGELOG_BRANCH="changelog/$VERSION"
         if ! git ls-remote --exit-code origin "refs/heads/$CHANGELOG_BRANCH" >/dev/null 2>&1; then
@@ -84,6 +106,7 @@ jobs:
   github-release-kpi:
     runs-on: ubuntu-24.04
     needs:
+      - current-branch
       - version
       - changelog
     permissions:
@@ -93,7 +116,7 @@ jobs:
 
     - name: Create GitHub release for kpi
       env:
-        VERSION: ${{ inputs.tag }}
+        VERSION: ${{ needs.current-branch.outputs.tag }}
         BODY: ${{ needs.changelog.outputs.body }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
@@ -111,6 +134,7 @@ jobs:
   github-release-kobo-docker:
     runs-on: ubuntu-24.04
     needs:
+      - current-branch
       - version
       - changelog
     steps:
@@ -125,7 +149,7 @@ jobs:
 
     - name: Create GitHub release for kobo-docker
       env:
-        VERSION: ${{ inputs.tag }}
+        VERSION: ${{ needs.current-branch.outputs.tag }}
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
       run: |
         if gh release view "$VERSION" --repo kobotoolbox/kobo-docker &>/dev/null; then
@@ -144,6 +168,7 @@ jobs:
   github-release-kobo-install:
     runs-on: ubuntu-24.04
     needs:
+      - current-branch
       - version
       - changelog
     steps:
@@ -158,7 +183,7 @@ jobs:
 
     - name: Create GitHub release for kobo-install
       env:
-        VERSION: ${{ inputs.tag }}
+        VERSION: ${{ needs.current-branch.outputs.tag }}
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
       run: |
         if gh release view "$VERSION" --repo kobotoolbox/kobo-install &>/dev/null; then
@@ -177,6 +202,7 @@ jobs:
   linear:
     runs-on: ubuntu-24.04
     needs:
+      - current-branch
       - version
       - github-release-kpi
       - github-release-kobo-docker
@@ -187,15 +213,16 @@ jobs:
       with:
         fetch-depth: 0
         fetch-tags: true
-    - uses: linear/linear-release-action@17b8c24f8ceb2b98cabaf1965ff83c55dd596fac # v.0.15.1
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
       with:
         access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
         command: complete
-        release_version: ${{ inputs.tag }}
+        release_version: ${{ needs.current-branch.outputs.tag }}
 
 
   notify:
     needs:
+      - current-branch
       - version
       - github-release-kpi
       - github-release-kobo-docker
@@ -206,20 +233,22 @@ jobs:
     secrets: inherit
     with:
       topic: "${{ needs.version.outputs.current_minor }} release"
-      content: ":rocket: `${{ inputs.tag }}` GitHub releases published for kpi, kobo-docker, and kobo-install."
+      content: ":rocket: `${{ needs.current-branch.outputs.tag }}` GitHub releases published for [kpi](https://github.com/kobotoolbox/kpi/releases/tag/${{ inputs.tag }}), kobo-docker, and kobo-install. @*support*"
 
 
   on-failure:
     needs:
+      - current-branch
+      - resolve-actor
       - version
       - changelog
       - github-release-kpi
       - github-release-kobo-docker
       - github-release-kobo-install
       - linear
-    if: ${{ !cancelled() && failure() }}
+    if: ${{ !cancelled() && (needs.version.result == 'failure' || needs.changelog.result == 'failure' || needs.github-release-kpi.result == 'failure' || needs.github-release-kobo-docker.result == 'failure' || needs.github-release-kobo-install.result == 'failure' || needs.linear.result == 'failure') }}
     secrets: inherit
     uses: './.github/workflows/zulip.yml'
     with:
       topic: "${{ needs.version.outputs.current_minor }} release"
-      content: ":warning: [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) failed to announce `${{ inputs.tag }}`. @*devs* please investigate."
+      content: ":warning: [run #${{github.run_number}}](${{github.server_url}}/${{github.repository}}/actions/runs/${{github.run_id}}) failed to announce `${{ needs.current-branch.outputs.tag }}`. ${{ needs.resolve-actor.outputs.mention || '@*devs*' }} please investigate."

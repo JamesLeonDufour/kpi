@@ -1,5 +1,5 @@
 _ = require 'underscore'
-cloneDeep = require('lodash.clonedeep')
+cloneDeep = require('lodash-es').cloneDeep
 $aliases = require './model.aliases'
 $configs = require './model.configs'
 formBuilderUtils = require '#/components/formBuilder/formBuilderUtils'
@@ -109,19 +109,39 @@ module.exports = do ->
         row.required = false
     return normalizedSurvey
 
+  # appends the items `list` doesn't have yet, in place. Falsy items are
+  # skipped: the null slot of a language list belongs to the form.
+  mergeMissing = (list, items)->
+    for item in items when item and item not in list
+      list.push(item)
+    return
+
   inputParser.parseArr = parseArr
 
   # pass baseSurvey whenever you import other asset into existing form
   inputParser.parse = (o, baseSurvey)->
     translations = o.translations
 
-    nullified = formBuilderUtils.nullifyTranslations(o.translations, o.translated, o.survey, baseSurvey)
+    nullified = formBuilderUtils.nullifyTranslations(o.translations, o.translated, o.survey, baseSurvey, o.choices)
 
     # we edit the received object directly, which is totally a case of BAD CODE™
     # but in fact is a necessary part of the nullify hack
     o.survey = nullified.survey;
+    # Choices are indexed by the same language list as the survey rows, so
+    # they have to be rewritten alongside them
+    o.choices = nullified.choices  if nullified.choices
     o.translations = nullified.translations
     o.translations_0 = nullified.translations_0
+
+    formParams = baseSurvey?._initialParams
+
+    if formParams?.translations_0 and o.translated
+      # On save only the columns in `translated` get a language appended, so a
+      # column the asset translates and the form doesn't would stay nameless.
+      mergeMissing((formParams.translated ?= []), o.translated)
+      # Same for the languages: `unnullifyTranslations` writes this list into
+      # the saved form.
+      mergeMissing((formParams.translations ?= [null]), o.translations)
 
     if o.survey
       o.survey = normalizeRequiredValues(o.survey)

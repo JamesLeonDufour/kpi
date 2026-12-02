@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional, Union
 from xml.dom import Node
@@ -14,15 +15,114 @@ from django.utils.translation import gettext as t
 from pyxform.survey_element import SurveyElement
 
 from kobo.apps.openrosa.apps.logger.exceptions import InstanceEmptyError
-from kobo.apps.openrosa.libs.utils.common_tags import XFORM_ID_STRING
+from kobo.apps.openrosa.libs.utils.common_tags import (
+    FORM_VERSIONS,
+    XFORM_ID_STRING,
+)
 from kpi.utils.log import logging
 from kpi.utils.xml import minidom_parsestring
+
+XHTML_NAMESPACE = '{http://www.w3.org/1999/xhtml}'
+XFORMS_NAMESPACE = '{http://www.w3.org/2002/xforms}'
+XFORMS_BIND_TAG = f'{XFORMS_NAMESPACE}bind'
 
 
 def add_uuid_prefix(uuid_: str) -> str:
     if ':' in uuid_:
         return uuid_
     return f'uuid:{uuid_}'
+
+
+# Scoping to the `<meta>` block is what tells our node apart from a question
+# that happens to be named `formVersions`, wherever inside `meta` it sits.
+# `<metadata>` is not matched, since `<meta` must be followed by a space or `>`.
+meta_block_regex = re.compile(r'(<meta(?:\s[^>]*)?>)(.*?)(</meta>)', re.DOTALL)
+# A `<meta>` written inside a comment or a CDATA section is text, not markup,
+# so the first textual match is not necessarily the metadata node
+comment_or_cdata_regex = re.compile(r'<!--.*?-->|<!\[CDATA\[.*?\]\]>', re.DOTALL)
+# Element tags, to walk the document depth. `<?xml …?>` and `<!DOCTYPE …>` do
+# not match, since a name has to start with a letter or an underscore
+tag_regex = re.compile(r'<(/?)([A-Za-z_][\w.:-]*)[^>]*?(/?)>')
+# Any `formVersions` element, whatever attributes or spacing a client gave it.
+# Anchoring on the exact tag would leave a forged `<formVersions source="x">`
+# in place, and `ElementTree` would then read it back ahead of ours.
+form_versions_regex = re.compile(
+    rf'<{FORM_VERSIONS}(?:\s[^>]*)?/>'
+    rf'|<{FORM_VERSIONS}(?:\s[^>]*)?>[^<]*</{FORM_VERSIONS}\s*>'
+)
+
+
+def set_form_versions(xml: str, form_versions: str = '') -> str:
+    """
+    Rewrite `meta/formVersions` in the raw submission XML.
+
+    Every `formVersions` inside the first `<meta>` block is removed, then
+    `form_versions` is written back as its last child. An empty value only
+    removes, which is what `strip_form_versions()` relies on.
+
+    Deliberately textual: re-serialising the parsed tree would normalise the
+    document (`<q/>` becomes `<q />`, the XML declaration is dropped, attribute
+    order changes), and the hash would no longer identify what the client sent.
+
+    Removing before writing means a client that puts its own `formVersions`
+    anywhere in `meta` gets it replaced rather than duplicated.
+
+    The XML comes back unchanged when there is no `<meta>` to anchor on: a
+    submission without one is rejected moments later by the `instanceID` check
+    in `create_instance()`, and one using a namespaced `<orx:meta>` simply keeps
+    no version history.
+    """
+
+    match = _find_meta_block(xml)
+    if not match:
+        return xml
+
+    opening, body, closing = match.groups()
+    body = form_versions_regex.sub('', body)
+
+    if FORM_VERSIONS in body:
+        # A shape we cannot remove without risking the document, such as a node
+        # wrapping other elements. Leave everything alone rather than append a
+        # second node next to it: neither is ever read as history, since
+        # `_get_form_versions()` only keeps uid-shaped values
+        return xml
+
+    if form_versions:
+        body += f'<{FORM_VERSIONS}>{form_versions}</{FORM_VERSIONS}>'
+
+    return f'{xml[:match.start()]}{opening}{body}{closing}{xml[match.end():]}'
+
+
+def _find_meta_block(xml: str) -> Union[re.Match, None]:
+    """
+    Return the match for the metadata node: the document element's direct
+    `<meta>` child.
+
+    A group may itself be named `meta`, and a `<meta>` inside a comment or a
+    CDATA section is text, not markup: neither is what the readers look at.
+
+    The caller rewrites the raw string, so it needs a position in that string.
+    `ElementTree` returns elements, never where they start, hence the scan.
+    Safe by construction: XML forbids a raw `<` in an attribute value, so no
+    tag can hide there.
+    """
+
+    ignored = [m.span() for m in comment_or_cdata_regex.finditer(xml)]
+    depth = 0
+
+    for tag in tag_regex.finditer(xml):
+        if any(start <= tag.start() < end for start, end in ignored):
+            continue
+
+        closing, name, self_closing = tag.groups()
+        if closing:
+            depth -= 1
+        elif not self_closing:
+            if depth == 1 and name == 'meta':
+                return meta_block_regex.match(xml, tag.start())
+            depth += 1
+
+    return None
 
 
 def get_meta_node_from_xml(
@@ -57,10 +157,11 @@ def get_meta_node_from_xml(
     return uuid_tag, xml
 
 
-def get_meta_from_xml(xml_str: str, meta_name: str) -> str:
+def get_meta_from_xml(xml_str: str, meta_name: str) -> str | None:
     if node_and_root := get_meta_node_from_xml(xml_str, meta_name):
         node, _ = node_and_root
         return node.firstChild.nodeValue.strip() if node.firstChild else None
+    return None
 
 
 def get_uuid_from_xml(xml):
@@ -82,7 +183,7 @@ def get_uuid_from_xml(xml):
     return None
 
 
-def get_root_uuid_from_xml(xml) -> tuple[str, bool]:
+def get_root_uuid_from_xml(xml) -> tuple[str | None, bool]:
     """
     Returns the value of <meta/rootUuid> from the given XML. If that node is missing,
     falls back to <meta/instanceID>. The boolean indicates whether a fallback was used.
@@ -151,6 +252,28 @@ def remove_uuid_prefix(uuid_: str) -> str:
     return re.sub(r'^uuid:', '', uuid_)
 
 
+def strip_form_versions(xml: str) -> str:
+    """
+    Return the submission XML without its `meta/formVersions` node.
+
+    That node is added by the server, after the client payload has been hashed
+    (see `logger_tools.add_form_versions()`). Hashing the stripped XML keeps
+    `xml_hash` identifying what the client actually sent, which is what
+    duplicate detection compares: Enketo splits a submission larger than 10 MB
+    into several POSTs carrying the same XML, and a redeployment in between
+    would otherwise change the hash and orphan the remaining attachments.
+
+    The node is inserted textually precisely so that removing it gives the
+    original payload back byte for byte. Only the one inside `<meta>` is
+    removed, so a question named `formVersions` is left alone.
+    """
+
+    if FORM_VERSIONS not in xml:
+        return xml
+
+    return set_form_versions(xml)
+
+
 def _xml_node_to_dict(node: Node, repeats: list = []) -> dict:
     assert isinstance(node, Node)
     if len(node.childNodes) == 0:
@@ -209,39 +332,6 @@ def _xml_node_to_dict(node: Node, repeats: list = []) -> dict:
             return {node.nodeName: value}
 
 
-def _flatten_dict(d, prefix):
-    """
-    Return a list of XPath, value pairs.
-    """
-    assert type(d) == dict
-    assert type(prefix) == list
-
-    for key, value in d.items():
-        new_prefix = prefix + [key]
-        if type(value) == dict:
-            for pair in _flatten_dict(value, new_prefix):
-                yield pair
-        elif type(value) == list:
-            for i, item in enumerate(value):
-                item_prefix = list(new_prefix)  # make a copy
-                # note on indexing xpaths: IE5 and later has
-                # implemented that [0] should be the first node, but
-                # according to the W3C standard it should have been
-                # [1]. I'm adding 1 to i to start at 1.
-                if i > 0:
-                    # hack: removing [1] index to be consistent across
-                    # surveys that have a single repitition of the
-                    # loop versus mutliple.
-                    item_prefix[-1] += '[%s]' % str(i + 1)
-                if type(item) == dict:
-                    for pair in _flatten_dict(item, item_prefix):
-                        yield pair
-                else:
-                    yield item_prefix, item
-        else:
-            yield new_prefix, value
-
-
 def _flatten_dict_nest_repeats(d, prefix):
     """
     Return a list of XPath, value pairs.
@@ -298,18 +388,6 @@ def _get_all_attributes(node):
             yield pair
 
 
-def _get_attributes_by_node(node):
-    """
-    Traverse the XML tree and yield each node with its attributes as a dictionary.
-    Only yields nodes that have attributes.
-    """
-    if hasattr(node, 'hasAttributes') and node.hasAttributes():
-        attrs = {key: node.getAttribute(key) for key in node.attributes.keys()}
-        yield node, attrs
-    for child in getattr(node, 'childNodes', []):
-        yield from _get_attributes_by_node(child)
-
-
 class XFormInstanceParser:
 
     def __init__(self, xml_str, data_dictionary, delay_parse=False):
@@ -361,9 +439,6 @@ class XFormInstanceParser:
     def to_flat_dict(self):
         return self._flat_dict
 
-    def get_attributes(self):
-        return self._attributes
-
     def _set_attributes(self):
         all_attributes = list(_get_all_attributes(self._root_node))
         for key, value in all_attributes:
@@ -390,32 +465,56 @@ class XFormInstanceParser:
         return result
 
 
-def xform_instance_to_dict(xml_str, data_dictionary):
-    parser = XFormInstanceParser(xml_str, data_dictionary)
-    return parser.to_dict()
-
-
-def xform_instance_to_flat_dict(xml_str, data_dictionary):
-    parser = XFormInstanceParser(xml_str, data_dictionary)
-    return parser.to_flat_dict()
-
-
-def parse_xform_instance(xml_str, data_dictionary):
-    parser = XFormInstanceParser(xml_str, data_dictionary)
-    return parser.get_flat_dict_with_attributes()
-
-
 def get_xform_media_question_xpaths(xform: 'logger.XForm') -> list:
-    parser = XFormInstanceParser(xform.xml, xform.data_dictionary(use_cache=True))
-    attributes_by_node = _get_attributes_by_node(parser.get_root_node())
-    media_field_xpaths = []
+    """
+    Return the XPaths of the questions that hold a file.
 
-    for node, attributes in attributes_by_node:
-        if 'mediatype' in attributes:
+    A question holds a file when its bind is of type `binary`. That is the only
+    mark of background audio and audit, which have no control in the body. The
+    `ref` of every body node that carries a `mediatype` is read as well, for an
+    upload control that has no such bind.
+
+    Only the binds of the model and the nodes of the body are walked. The
+    instance and the translations, which make up most of a large form, are not.
+    """
+
+    # `fromstring_preserve_root_xmlns()`, used everywhere else, is deliberately not
+    # used here: nothing here writes the tree back, and it's almost 4x faster for the
+    # same XPaths.
+    root = ET.fromstring(xform.xml)
+    model = root.find(f'{XHTML_NAMESPACE}head/{XFORMS_NAMESPACE}model')
+    body = root.find(f'{XHTML_NAMESPACE}body')
+
+    if model is None or body is None:
+        # Not the structure that pyxform writes, so walk the whole form
+        binds = root.iter(XFORMS_BIND_TAG)
+        controls = root.iter()
+    else:
+        binds = model.iterfind(XFORMS_BIND_TAG)
+        controls = body.iter()
+
+    # An upload control and its bind give the same XPath. A dict drops the
+    # duplicate and keeps the order
+    media_field_xpaths = {}
+
+    for bind in binds:
+        if bind.get('type') == 'binary' and (nodeset := bind.get('nodeset')):
             # We are returning XPaths, leading slash should be removed
-            media_field_xpaths.append(attributes['ref'][1:])
+            media_field_xpaths[nodeset.lstrip('/')] = None
 
-    return media_field_xpaths
+    for element in controls:
+        if 'mediatype' not in element.attrib:
+            continue
+
+        if not (ref := element.get('ref')):
+            logging.warning(
+                f'XForm #{xform.pk} holds a media node with no usable `ref`'
+            )
+            continue
+
+        media_field_xpaths[ref.lstrip('/')] = None
+
+    return list(media_field_xpaths)
 
 
 def get_abbreviated_xpath(element: SurveyElement) -> str:

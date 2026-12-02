@@ -7,7 +7,10 @@ from django.utils.translation import gettext_lazy as t
 from rest_framework import serializers
 
 from kobo.apps.openrosa.apps.logger.models import Instance
-from kobo.apps.subsequences.actions import ACTION_IDS_TO_CLASSES
+from kobo.apps.subsequences.actions import (
+    ACTION_IDS_TO_CLASSES,
+    AUTOMATIC_TRANSCRIPTION_ACTION_IDS,
+)
 from kobo.apps.subsequences.models import (
     BulkActionItemStatus,
     BulkActionStatus,
@@ -17,12 +20,14 @@ from kobo.apps.subsequences.models import (
     SubsequenceBulkAction,
     SubsequenceBulkActionItem,
 )
+from kobo.apps.subsequences.utils.survey import get_survey_question_type
 from kobo.apps.subsequences.utils.time import utc_datetime_to_js_str
 
-# This message reaches the UI, so it must be translatable. Wrap here rather
+# These messages reach the UI, so they must be translatable. Wrap here rather
 # than at the call site: `makemessages` only extracts literal arguments, so
 # `t(CONSTANT)` would leave the string out of the catalogs entirely.
 INVALID_PARAMS_ERROR = t('Invalid parameters for this action')
+INVALID_SOURCE_TYPE_ERROR = t('This action is not supported for this question type')
 
 
 class QuestionAdvancedFeatureUpdateSerializer(serializers.ModelSerializer):
@@ -76,17 +81,31 @@ class QuestionAdvancedFeatureSerializer(serializers.ModelSerializer):
             # `str(ve)` is too verbose: it includes the whole schema and the
             # submitted instance
             raise serializers.ValidationError(INVALID_PARAMS_ERROR) from ve
+        self._validate_source_type(Action, attrs.get('question_xpath'))
         return data
+
+    def _validate_source_type(self, action_class, question_xpath):
+        """
+        Reject enabling an action on an unsupported source question type.
+
+        Skips silently when the xpath cannot be resolved in the survey (older
+        versions, group edge cases) so existing creation flows are not broken.
+        """
+        view = self.context.get('view')
+        asset = getattr(view, 'asset', None)
+        if asset is None or not action_class.allowed_source_types:
+            return
+        source_type = get_survey_question_type(asset, question_xpath)
+        if source_type is None:
+            return
+        if source_type not in action_class.allowed_source_types:
+            raise serializers.ValidationError(INVALID_SOURCE_TYPE_ERROR)
 
 
 class QATagTrackerSerializer(serializers.ModelSerializer):
     class Meta:
         model = QATagTracker
         fields = ['value']
-
-
-class BulkActionUserSerializer(serializers.Serializer):
-    username = serializers.CharField()
 
 
 class BulkActionSubmissionStatusSerializer(serializers.Serializer):
@@ -111,6 +130,7 @@ class BulkActionResponseSerializer(serializers.ModelSerializer):
             'submission_uuids',
             'submission_statuses',
             'params',
+            'auto_accept',
             'progress',
             'created_by',
             'date_created',
@@ -143,7 +163,7 @@ class BulkActionResponseSerializer(serializers.ModelSerializer):
 
 class BulkActionCreateSerializer(serializers.Serializer):
     ACTION_CHOICES = (
-        'automatic_google_transcription',
+        *AUTOMATIC_TRANSCRIPTION_ACTION_IDS,
         'automatic_google_translation',
     )
 
@@ -154,6 +174,7 @@ class BulkActionCreateSerializer(serializers.Serializer):
         allow_empty=False,
     )
     params = serializers.DictField()
+    auto_accept = serializers.BooleanField(default=False)
 
     def validate_submission_uuids(self, value):
         deduped = list(dict.fromkeys(value))
@@ -263,7 +284,7 @@ class BulkActionCreateSerializer(serializers.Serializer):
         for submission_uuid in submission_uuids:
             supplement = supplements_by_uuid.get(submission_uuid, {})
             question_data = supplement.get(question_xpath) or {}
-            if action_id == 'automatic_google_transcription':
+            if action_id in AUTOMATIC_TRANSCRIPTION_ACTION_IDS:
                 if self._has_existing_transcription(question_data, params):
                     ineligible.add(submission_uuid)
             elif action_id == 'automatic_google_translation':
@@ -274,7 +295,7 @@ class BulkActionCreateSerializer(serializers.Serializer):
 
     def _has_existing_transcription(self, question_data: dict, params: dict) -> bool:
         candidates = []
-        for key in ('manual_transcription', 'automatic_google_transcription'):
+        for key in ('manual_transcription', *AUTOMATIC_TRANSCRIPTION_ACTION_IDS):
             action_data = question_data.get(key) or {}
             candidates.extend(action_data.get('_versions', []))
 
@@ -354,6 +375,7 @@ class BulkActionCreateSerializer(serializers.Serializer):
                     params=validated_data['params'],
                     created_by=request.user.username,
                     submission_root_uuids=validated_data['submission_uuids'],
+                    auto_accept=validated_data['auto_accept'],
                 )
                 bulk_action.start_batch()
             bulk_action.skipped_uuids = validated_data.get('skipped_uuids', [])
@@ -412,7 +434,7 @@ class BulkAcceptSerializer(serializers.Serializer):
     """
 
     ACTION_CHOICES = (
-        'automatic_google_transcription',
+        *AUTOMATIC_TRANSCRIPTION_ACTION_IDS,
         'automatic_google_translation',
     )
 

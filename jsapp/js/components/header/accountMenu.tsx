@@ -3,6 +3,7 @@ import { IconLogout, IconWorldFilled } from '@tabler/icons-react'
 import React, { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ACCOUNT_ROUTES } from '#/account/routes.constants'
+import { useLogout } from '#/auth/useLogout'
 import bem from '#/bem'
 import Menu from '#/components/common/Menu'
 import Avatar from '#/components/common/avatar'
@@ -10,7 +11,7 @@ import type { LabelValuePair } from '#/dataInterface'
 import { dataInterface } from '#/dataInterface'
 import envStore from '#/envStore'
 import { isAnyRouteBlockerActive } from '#/router/routerUtils'
-import sessionStore from '#/stores/session'
+import profileStore from '#/stores/profile'
 import { KOBO_Z_INDEX } from '#/theme/kobo/zIndex'
 import { currentLang } from '#/utils'
 import ButtonNew from '../common/ButtonNew'
@@ -28,6 +29,11 @@ export default function AccountMenu() {
   // quick access to logout matters more than quick access to languages.
   const [isLanguageSelectorVisible, setIsLanguageSelectorVisible] = useState<boolean>(false)
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false)
+  const logout = useLogout()
+
+  async function handleLogout() {
+    await logout.mutateAsync()
+  }
 
   const toggleLanguageSelector = () => {
     setIsLanguageSelectorVisible(!isLanguageSelectorVisible)
@@ -57,12 +63,12 @@ export default function AccountMenu() {
     }
   }
 
-  if (!sessionStore.isLoggedIn) {
+  if (!profileStore.isLoggedIn) {
     return null
   }
 
-  const accountName = sessionStore.currentAccount.username
-  const accountEmail = 'email' in sessionStore.currentAccount ? sessionStore.currentAccount.email : ''
+  const accountName = profileStore.currentAccount.username
+  const accountEmail = 'email' in profileStore.currentAccount ? profileStore.currentAccount.email : ''
 
   const currentLanguage = currentLang()
 
@@ -150,7 +156,7 @@ export default function AccountMenu() {
             </bem.AccountBox__menuLI>
 
             <bem.AccountBox__menuLI m={'logout'} key='4'>
-              <ButtonNew leftIcon={IconLogout} variant='transparent' onClick={sessionStore.logOut}>
+              <ButtonNew leftIcon={IconLogout} variant='transparent' onClick={handleLogout}>
                 {t('Logout')}
               </ButtonNew>
             </bem.AccountBox__menuLI>

@@ -7,10 +7,10 @@ import constance
 import requests
 from django.db import transaction
 from rest_framework import status
-from ssrf_protect.ssrf_protect import SSRFProtect, SSRFProtectException
+from ssrf_protect.exceptions import SSRFProtectException
 
 from kpi.utils.log import logging
-from kpi.utils.strings import split_lines_to_list
+from kpi.utils.ssrf import SSRFProtectedSession
 from ..constants import KOBO_INTERNAL_ERROR_STATUS_CODE, RETRIABLE_STATUS_CODES
 from ..exceptions import HookRemoteServerDownError
 from .hook import Hook
@@ -89,12 +89,13 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
         # Just to be sure, we don't retry, set the number of tries at the limit
         return constance.config.HOOK_MAX_RETRIES + 1
 
-    def send(self) -> bool:
+    def send(self, allow_retry: bool = True) -> bool:
         """
         Sends data to external endpoint.
 
         Raise an exception if something is wrong. Retries are only allowed
-        when `HookRemoteServerDownError` is raised.
+        when `HookRemoteServerDownError` is raised, which never happens when
+        `allow_retry` is False.
         """
 
         if not self._hook.active:
@@ -118,7 +119,7 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
             )
             return False
 
-        # Need to declare response before requests.post assignment in case of
+        # Need to declare response before session.post assignment in case of
         # RequestException
         response = None
 
@@ -155,17 +156,6 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
                 }
             )
 
-        ssrf_protect_options = {}
-        if constance.config.SSRF_ALLOWED_IP_ADDRESS.strip():
-            ssrf_protect_options['allowed_ip_addresses'] = split_lines_to_list(
-                constance.config.SSRF_ALLOWED_IP_ADDRESS
-            )
-
-        if constance.config.SSRF_DENIED_IP_ADDRESS.strip():
-            ssrf_protect_options['denied_ip_addresses'] = split_lines_to_list(
-                constance.config.SSRF_DENIED_IP_ADDRESS
-            )
-
         # Update the status to PROCESSING to indicate the Celery task has begun
         # execution. This distinguishes it from the initial PENDING state created in
         # call_services() before the task was scheduled, confirming the task was
@@ -181,8 +171,10 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
         log_status = HookLogStatus.FAILED
 
         try:
-            SSRFProtect.validate(self._hook.endpoint, options=ssrf_protect_options)
-            response = requests.post(self._hook.endpoint, timeout=30, **request_kwargs)
+            with SSRFProtectedSession() as session:
+                response = session.post(
+                    self._hook.endpoint, timeout=30, **request_kwargs
+                )
             response.raise_for_status()
             status_code = response.status_code
             message = response.text
@@ -201,8 +193,9 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
                 status_code = status.HTTP_504_GATEWAY_TIMEOUT
 
             if (
-                status_code in RETRIABLE_STATUS_CODES
-                and self._tries < constance.config.HOOK_MAX_RETRIES + 1
+                allow_retry
+                and status_code in RETRIABLE_STATUS_CODES
+                and self._tries < constance.config.HOOK_MAX_RETRIES
             ):
                 log_status = HookLogStatus.PENDING
                 raise HookRemoteServerDownError from e
@@ -272,9 +265,10 @@ class ServiceDefinitionInterface(metaclass=ABCMeta):
                 log.status = log_status
 
                 if log.status == HookLogStatus.PENDING and (
-                    # +1 because the first attempt is not a retry
+                    # `tries` includes the initial attempt, so the last allowed
+                    # attempt is `HOOK_MAX_RETRIES + 1`
                     log.tries
-                    > constance.config.HOOK_MAX_RETRIES + 1
+                    > constance.config.HOOK_MAX_RETRIES
                 ):
                     log.status = HookLogStatus.FAILED
 

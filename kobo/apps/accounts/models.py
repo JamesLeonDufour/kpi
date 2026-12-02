@@ -6,6 +6,7 @@ from allauth.account.signals import email_confirmed
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.dispatch import receiver
+from django.utils.translation import gettext_lazy as _
 
 EMAIL_DOMAIN_REGEX = re.compile(r'^[a-zA-Z0-9.-]+\.[a-zA-Z0-9_-]{2,}$')
 
@@ -85,6 +86,11 @@ class SocialAppCustomData(models.Model):
     """Model for adding custom data fields to a SocialApp. For now, any
     application with customization is treated as a "private" application."""
 
+    class LogoutBehavior(models.TextChoices):
+        LOCAL_ONLY = 'local_only', _('Local logout only')
+        RP_INITIATED = 'rp_initiated', _('RP-initiated logout (IdP end session)')
+        PROMPT_LOGIN = 'prompt_login', _('Prompt login on every sign-in')
+
     social_app = models.OneToOneField(
         'socialaccount.SocialApp',
         on_delete=models.CASCADE,
@@ -98,9 +104,62 @@ class SocialAppCustomData(models.Model):
     managed = models.BooleanField(
         default=False, help_text='Allow clients to manage users exclusively through SSO'
     )
+    open_signup = models.BooleanField(
+        default=False,
+        help_text=(
+            'Allow users authenticated by this provider to sign up even when '
+            'site-wide registration is closed. The global email allowlist is '
+            'waived, but the blacklist and managed-domain ownership rules '
+            'still apply. Do not enable for a provider anyone can use (such '
+            'as Google or Microsoft): it would open signup to everyone.'
+        ),
+    )
+    logout_behavior = models.CharField(
+        max_length=20,
+        choices=LogoutBehavior.choices,
+        default=LogoutBehavior.LOCAL_ONLY,
+        help_text=_('Logout behavior for this SSO provider'),
+    )
+    end_session_endpoint = models.URLField(
+        blank=True,
+        null=True,
+        help_text=_(
+            'Custom OIDC end session endpoint (optional; auto-discovered if left blank)'
+        ),
+    )
+    post_logout_redirect_uri = models.URLField(
+        blank=True,
+        null=True,
+        help_text=_(
+            'URL to redirect to after IdP logout (optional; defaults to Kobo login)'
+        ),
+    )
+    send_in_app_message = models.BooleanField(
+        default=True, help_text='Notify unlinked users on managed SSO activation'
+    )
+    in_app_message = models.OneToOneField(
+        'help.InAppMessage',
+        on_delete=models.SET_NULL,
+        related_name='custom_data',
+        null=True,
+        blank=True,
+    )
 
     def __str__(self):
         return f'{self.social_app.name} Custom Data'
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._initially_managed = self.managed
+        if self.pk:
+            self._initial_domains = list(self.domains.values_list('domain', flat=True))
+        else:
+            self._initial_domains = []
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        self._initially_managed = self.managed
+        self._initial_domains = list(self.domains.values_list('domain', flat=True))
 
 
 def validate_domain(value):
@@ -139,7 +198,24 @@ class SocialAppManagedDomain(models.Model):
             domain__iexact=domain, social_app__managed=True
         ).exists()
 
+    @classmethod
+    def get_managing_sso(cls, user):
+        domain = get_normalized_domain(user.email)
+        managed_domain = cls.objects.filter(
+            domain__iexact=domain, social_app__managed=True
+        ).first()
+        if managed_domain:
+            return managed_domain.social_app.social_app
+        return None
+
     def save(self, *args, **kwargs):
         if self.domain:
             self.domain = self.domain.strip().lower()
         super().save(*args, **kwargs)
+
+
+def get_normalized_domain(email):
+    _, separator, domain = email.rpartition('@')
+    if not separator:
+        return ''
+    return domain.strip().lower()

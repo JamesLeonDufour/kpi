@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import logging
 import os
@@ -8,6 +9,7 @@ import re
 import sys
 import traceback
 import unicodedata
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Generator, Optional, Union
@@ -23,7 +25,6 @@ from django.conf import settings
 from django.core.exceptions import (
     MultipleObjectsReturned,
     PermissionDenied,
-    ValidationError,
 )
 from django.core.files.base import File
 from django.core.mail import mail_admins
@@ -38,9 +39,6 @@ from django.http import (
 from django.utils import timezone as dj_timezone
 from django.utils.encoding import DjangoUnicodeDecodeError, smart_str
 from django.utils.translation import gettext as t
-from modilabs.utils.subprocess_timeout import ProcessTimedOut
-from pyxform.errors import PyXFormError
-from pyxform.xform2json import create_survey_element_from_xml
 from rest_framework.exceptions import NotAuthenticated
 
 from kobo.apps.data_collectors.authentication import DataCollectorUser
@@ -68,7 +66,6 @@ from kobo.apps.openrosa.apps.logger.models.instance import (
     InstanceHistory,
     get_id_string_from_xml_str,
 )
-from kobo.apps.openrosa.apps.logger.models.xform import XLSFormError
 from kobo.apps.openrosa.apps.logger.signals import (
     update_xform_daily_counter,
     update_xform_monthly_counter,
@@ -83,20 +80,27 @@ from kobo.apps.openrosa.apps.logger.xform_instance_parser import (
     get_submission_date_from_xml,
     get_uuid_from_xml,
     get_xform_media_question_xpaths,
+    set_form_versions,
+    strip_form_versions,
 )
 from kobo.apps.openrosa.apps.viewer.models.data_dictionary import DataDictionary
 from kobo.apps.openrosa.apps.viewer.models.parsed_instance import ParsedInstance
 from kobo.apps.openrosa.libs.utils import common_tags
-from kobo.apps.openrosa.libs.utils.model_tools import queryset_iterator, set_uuid
+from kobo.apps.openrosa.libs.utils.model_tools import queryset_iterator
 from kobo.apps.openrosa.libs.utils.viewer_tools import get_mongo_userform_id
 from kobo.apps.organizations.constants import UsageType
-from kobo.apps.stripe.utils.limit_enforcement import check_exceeded_limit
+from kobo.apps.stripe.utils.limit_enforcement import check_exceeded_limits
 from kpi.constants import PERM_ADD_SUBMISSIONS, PERM_CHANGE_SUBMISSIONS
 from kpi.deployment_backends.kc_access.storage import (
     default_kobocat_storage as default_storage,
 )
 from kpi.deployment_backends.kc_access.utils import kc_transaction_atomic
 from kpi.utils.files import normalize_nfc
+from kpi.utils.form_versions import (
+    get_collected_version_uid,
+    load_deployed_version_ids,
+    version_uid_regex,
+)
 from kpi.utils.hash import calculate_hash
 from kpi.utils.mongo_helper import MongoHelper
 from kpi.utils.object_permission import get_database_user
@@ -104,15 +108,109 @@ from kpi.utils.usage_calculator import ServiceUsageCalculator
 from kpi.utils.xml import fromstring_preserve_root_xmlns
 
 OPEN_ROSA_VERSION_HEADER = 'X-OpenRosa-Version'
-HTTP_OPEN_ROSA_VERSION_HEADER = 'HTTP_X_OPENROSA_VERSION'
 OPEN_ROSA_VERSION = '1.0'
 DEFAULT_CONTENT_TYPE = 'text/xml; charset=utf-8'
 DEFAULT_CONTENT_LENGTH = settings.OPENROSA_DEFAULT_CONTENT_LENGTH
 
-uuid_regex = re.compile(r'<formhub>\s*<uuid>\s*([^<]+)\s*</uuid>\s*</formhub>',
-                        re.DOTALL)
+form_uuid_regex = re.compile(
+    r'<formhub>\s*<uuid>\s*([^<]+)\s*</uuid>\s*</formhub>', re.DOTALL
+)
 
 mongo_instances = settings.MONGO_DB.instances
+
+
+def add_form_versions(xml: str, xform: XForm, previous_xml: str | None = None) -> str:
+    """
+    Write to `meta/formVersions` the versions of the form whose fields the
+    submission's answers belong to, oldest first, as a space-separated list.
+    That is where the fields of a submission are looked up.
+
+    - A new submission records the version that it was collected with, when that is
+      not the deployed one, i.e. it was collected offline and sent once a newer
+      version was deployed. The deployed version is left out: none of the
+      answers were given against it.
+    - An edit records the history of the record being edited, the version that it
+      was collected with, the version that the incoming XML declares, and the
+      deployed version, since a bulk edit keeps the old `__version__` while
+      writing answers that the deployed form asks for.
+
+    `__version__` is left untouched. When the deployed version alone describes
+    the submission, which is the case for the vast majority of them, the XML is
+    returned unchanged so that it keeps the exact bytes the client sent.
+
+    `previous_xml` is the submission being edited, and it is the only source of
+    history: what the incoming XML claims under `meta/formVersions` is
+    discarded, since a client could otherwise drop the versions that it has really
+    been through. A new submission passes `None` and starts from nothing.
+
+    The version that a submission was collected with is read by
+    `get_collected_version_uid()`. It is `__version__` for a recent one, and
+    the asset's versions are only loaded for an old one, which may name its
+    version under other nodes, by a reversion id or by an alias.
+
+    The node is read through `ElementTree` but written textually, so that
+    `strip_form_versions()` gives the client payload back byte for byte and
+    `xml_hash` keeps identifying what was actually submitted.
+
+    A version already in the history is never removed.
+    """
+
+    deployed_version_uid = xform.deployed_version_uid
+    # Loaded once at most, and only for a submission old enough to need it
+    load_version_ids = functools.cache(
+        lambda: load_deployed_version_ids(xform.kpi_asset_uid)
+    )
+
+    xml_parsed = fromstring_preserve_root_xmlns(xml)
+    submission_version = get_collected_version_uid(xml_parsed, load_version_ids)
+
+    form_versions = []
+    if previous_xml is not None:
+        # 1) Retrieve every version the record being edited has already been through…
+        # Don't trust what the client sent, retrieve form versions from previous version
+        previous_xml_parsed = fromstring_preserve_root_xmlns(previous_xml)
+        form_versions, _ = _get_form_versions(previous_xml_parsed)
+        previous_version = get_collected_version_uid(
+            previous_xml_parsed, load_version_ids
+        )
+        if previous_version and previous_version not in form_versions:
+            # `meta/formVersions` is absent from a record that only ever knew
+            # one version, so the version that it was collected with is the only
+            # trace of it
+            form_versions.append(previous_version)
+
+    if submission_version and submission_version not in form_versions:
+        # 2) … then, the version that the client says it collected with
+        form_versions.append(submission_version)
+
+    if (
+        previous_xml is not None
+        and deployed_version_uid
+        and deployed_version_uid not in form_versions
+    ):
+        # 3) … and last, on an edit, the version deployed when it arrived: a
+        # bulk edit keeps the old `__version__` while writing answers the
+        # deployed form asks for. A new submission collected offline gave none
+        # of its answers against it, so it is left out. A form we cannot place
+        # has none, which is a reason to add nothing, never a reason to drop
+        # the history above
+        form_versions.append(deployed_version_uid)
+
+    if len(form_versions) < 2 and (
+        not deployed_version_uid or form_versions in ([], [deployed_version_uid])
+    ):
+        # Only the deployed version, or no way to tell it apart, so nothing
+        # worth recording. Stripping also clears a node that the client made up, or
+        # one inherited by `duplicate_submission()`
+        return strip_form_versions(xml)
+
+    form_versions_text = ' '.join(form_versions)
+    recorded = xml_parsed.find(common_tags.META_FORM_VERSIONS)
+    if recorded is not None and recorded.text == form_versions_text:
+        # Already what we would write, so leave the bytes alone
+        return xml
+
+    return set_form_versions(xml, form_versions_text)
 
 
 def check_submission_permissions(
@@ -172,14 +270,13 @@ def check_edit_submission_permissions(
 
 
 def create_instance(
-    username: str,
     xml_file: File,
     media_files: Generator[File],
+    request: 'rest_framework.request.Request',
     status: str = 'submitted_via_web',
-    uuid: str = None,
     date_created_override: datetime = None,
-    request: Optional['rest_framework.request.Request'] = None,
     check_usage_limits: bool = True,
+    owner_username: str = None,
 ) -> Instance:
     """
     Processes form submissions by creating or updating an Instance in an atomic
@@ -201,16 +298,23 @@ def create_instance(
     content.
 
     Parameters:
-        username (str):  The username associated with the submission.
         xml_file (File): A file-like object containing the XML form submission.
         media_files (Generator[File]): Generator yielding media file objects.
+        request (Request): Request whose user is the submitter, used for
+                           permission checks.
         status (str, optional): Submission status (default 'submitted_via_web').
-        uuid (str, optional): Unique identifier for the submission.
         date_created_override (datetime, optional): Override for the submission's
                                                     creation date.
-        request (Optional[Request]): Request object used for permission checks.
         check_usage_limits (bool, optional): Bypasses enforcement of limits for
                                              submissions/storage.
+        owner_username (str, optional): Username of the form owner, used only to
+                                        locate the form when `formhub/uuid` does
+                                        not identify it. It lets the lookup fall
+                                        back on `id_string` when the XML has no
+                                        `formhub/uuid`, and picks the form owned
+                                        by this user when several forms share
+                                        that `id_string`. Permission checks rely
+                                        on `request.user` only.
 
     Returns:
         Instance: The updated or newly created submission instance
@@ -227,14 +331,17 @@ def create_instance(
                                         processed.
         PermissionDenied: If the submission fails permission checks.
     """
-    if username:
-        username = username.lower()
+    if owner_username:
+        owner_username = owner_username.lower()
 
     xml = smart_str(xml_file.read())
     validate_xml_chars(xml)
-    xml_hash = Instance.get_hash(xml)
-    xform = get_xform_from_submission(xml, username, uuid)
+    xform = get_xform_from_submission(xml, owner_username)
     check_submission_permissions(request, xform)
+    # `Instance.get_hash()` excludes `meta/formVersions`, so duplicate detection
+    # compares what the client sent and stays unaffected by a redeployment
+    # landing between two POSTs of the same submission
+    xml_hash = Instance.get_hash(xml)
     if (
         settings.STRIPE_ENABLED
         and constance.config.USAGE_LIMIT_ENFORCEMENT
@@ -242,13 +349,17 @@ def create_instance(
     ):
         calculator = ServiceUsageCalculator(xform.user)
         balances = calculator.get_usage_balances()
-        for usage_type in [UsageType.STORAGE_BYTES, UsageType.SUBMISSION]:
-            balance = balances[usage_type]
-            if balance and balance['exceeded']:
-                check_exceeded_limit(xform.user, UsageType.SUBMISSION)
-                check_exceeded_limit(xform.user, UsageType.STORAGE_BYTES)
+        exceeded_types = [
+            usage_type
+            for usage_type in [UsageType.STORAGE_BYTES, UsageType.SUBMISSION]
+            if balances[usage_type] and balances[usage_type]['exceeded']
+        ]
+        if exceeded_types:
+            check_exceeded_limits(
+                xform.user, [UsageType.SUBMISSION, UsageType.STORAGE_BYTES]
+            )
 
-                raise ExceededUsageLimitError({'type': usage_type})
+            raise ExceededUsageLimitError({'type': exceeded_types[0]})
 
     # get root uuid
     root_uuid, fallback_on_uuid = get_root_uuid_from_xml(xml)
@@ -279,6 +390,14 @@ def create_instance(
             if not has_new_attachments:
                 raise DuplicateInstanceError
             else:
+                # The XML is unchanged but `_attachments` is not: refresh
+                # `date_modified` so API consumers can detect the change.
+                # A queryset update avoids `Instance.save()`, which would
+                # reprocess the XML and fire the `post_save` receivers
+                existing_instance.date_modified = dj_timezone.now()
+                Instance.objects.filter(pk=existing_instance.pk).update(
+                    date_modified=existing_instance.date_modified
+                )
                 # Update Mongo via the related ParsedInstance
                 existing_instance.parsed_instance.save(asynchronous=False)
                 update_user_counters(
@@ -355,8 +474,10 @@ def create_instance(
             )
 
             if settings.STRIPE_ENABLED:
-                check_exceeded_limit(xform.user, UsageType.SUBMISSION)
-                check_exceeded_limit(xform.user, UsageType.STORAGE_BYTES)
+                check_exceeded_limits(
+                    xform.user,
+                    [UsageType.SUBMISSION, UsageType.STORAGE_BYTES],
+                )
 
             return instance
 
@@ -454,25 +575,24 @@ def get_instance_or_404(**criteria):
         raise Http404
 
 
-def get_uuid_from_submission(xml):
+def get_form_uuid_from_submission(xml):
     # parse UUID from uploaded XML
-    split_xml = uuid_regex.split(xml)
+    split_xml = form_uuid_regex.split(xml)
 
     # check that xml has UUID
     return len(split_xml) > 1 and split_xml[1] or None
 
 
-def get_xform_from_submission(xml, username, uuid=None):
-    # check alternative form submission ids
-    uuid = uuid or get_uuid_from_submission(xml)
+def get_xform_from_submission(xml, owner_username):
+    form_uuid = get_form_uuid_from_submission(xml)
 
-    if not username and not uuid:
+    if not owner_username and not form_uuid:
         raise InstanceInvalidUserError()
 
-    if uuid:
+    if form_uuid:
         # try to find the form by its uuid which is the ideal condition
         try:
-            xform = XForm.objects.select_related('user').get(uuid=uuid)
+            xform = XForm.objects.select_related('user').get(uuid=form_uuid)
         except XForm.DoesNotExist:
             pass
         else:
@@ -516,7 +636,7 @@ def get_xform_from_submission(xml, username, uuid=None):
             owned = [
                 xform
                 for xform in conforming
-                if username and xform.user.username == username
+                if owner_username and xform.user.username == owner_username
             ]
             if len(owned) == 1:
                 return owned[0]
@@ -617,44 +737,6 @@ def http_open_rosa_error_handler(func, request):
     yield result
 
 
-def inject_instanceid(xml_str, uuid):
-    if get_uuid_from_xml(xml_str) is None:
-        xml = clean_and_parse_xml(xml_str)
-        children = xml.childNodes
-        if children.length == 0:
-            raise ValueError(t('XML string must have a survey element.'))
-
-        # check if we have a meta tag
-        survey_node = children.item(0)
-        meta_tags = [
-            n
-            for n in survey_node.childNodes
-            if n.nodeType == Node.ELEMENT_NODE and n.tagName.lower() == 'meta'
-        ]
-        if len(meta_tags) == 0:
-            meta_tag = xml.createElement('meta')
-            xml.documentElement.appendChild(meta_tag)
-        else:
-            meta_tag = meta_tags[0]
-
-        # check if we have an instanceID tag
-        uuid_tags = [
-            n
-            for n in meta_tag.childNodes
-            if n.nodeType == Node.ELEMENT_NODE and n.tagName == 'instanceID'
-        ]
-        if len(uuid_tags) == 0:
-            uuid_tag = xml.createElement('instanceID')
-            meta_tag.appendChild(uuid_tag)
-        else:
-            uuid_tag = uuid_tags[0]
-        # insert meta and instanceID
-        text_node = xml.createTextNode('uuid:%s' % uuid)
-        uuid_tag.appendChild(text_node)
-        return xml.toxml()
-    return xml_str
-
-
 def mongo_sync_status(remongo=False, update_all=False, user=None, xform=None):
     """
     Check the status of records in the PostgreSQL db versus MongoDB.
@@ -731,54 +813,6 @@ def mongo_sync_status(remongo=False, update_all=False, user=None, xform=None):
     return report_string
 
 
-def publish_form(callback):
-    try:
-        return callback()
-    except (PyXFormError, XLSFormError) as e:
-        return {
-            'type': 'alert-error',
-            'text': str(e)
-        }
-    except IntegrityError as e:
-        return {
-            'type': 'alert-error',
-            'text': str(e),
-        }
-    except ValidationError as e:
-        # on clone invalid URL
-        return {
-            'type': 'alert-error',
-            'text': t('Invalid URL format.'),
-        }
-    except AttributeError as e:
-        # form.publish returned None, not sure why...
-        return {
-            'type': 'alert-error',
-            'text': str(e)
-        }
-    except ProcessTimedOut as e:
-        # catch timeout errors
-        return {
-            'type': 'alert-error',
-            'text': t('Form validation timeout, please try again.'),
-        }
-    except Exception as e:
-        # TODO: Something less horrible. This masks storage backend
-        # `ImportError`s and who knows what else
-
-        # ODK validation errors are vanilla errors and it masks a lot of regular
-        # errors if we try to catch it so let's catch it, BUT reraise it
-        # if we don't see typical ODK validation error messages in it.
-        if 'ODK Validate Errors' not in str(e):
-            raise
-
-        # error in the XLS file; show an error to the user
-        return {
-            'type': 'alert-error',
-            'text': str(e)
-        }
-
-
 def publish_xls_form(xls_file, user, id_string=None):
     """
     Creates or updates a DataDictionary with supplied xls_file,
@@ -801,18 +835,6 @@ def publish_xls_form(xls_file, user, id_string=None):
         except IntegrityError as e:
             raise e
         return dd
-
-
-def publish_xml_form(xml_file, user):
-    xml = smart_str(xml_file.read())
-    survey = create_survey_element_from_xml(xml)
-    form_json = survey.to_json()
-    dd = DataDictionary(user=user, xml=xml, json=form_json)
-    dd.mark_start_time_boolean()
-    set_uuid(dd)
-    dd.set_uuid_in_xml()
-    dd.save()
-    return dd
 
 
 def report_exception(subject, info, exc_info=None):
@@ -861,26 +883,30 @@ def response_with_mimetype_and_name(
 
 
 def safe_create_instance(
-    username: str,
     xml_file: File,
-    media_files: Union[list, Generator[File]],
-    uuid: Optional[str] = None,
-    date_created_override: Optional[datetime] = None,
-    request: Optional['rest_framework.request.Request'] = None,
+    media_files: Generator[File],
+    request: 'rest_framework.request.Request',
+    status: str = 'submitted_via_web',
+    date_created_override: datetime = None,
+    check_usage_limits: bool = True,
+    owner_username: str = None,
 ):
-    """Create an instance and catch exceptions.
+    """
+    Create an instance and catch exceptions.
 
     :returns: A list [error, instance] where error is None if there was no
         error.
     """
+
     with http_open_rosa_error_handler(
         lambda: create_instance(
-            username,
-            xml_file,
-            media_files,
-            uuid=uuid,
-            date_created_override=date_created_override,
+            xml_file=xml_file,
+            media_files=media_files,
             request=request,
+            status=status,
+            date_created_override=date_created_override,
+            check_usage_limits=check_usage_limits,
+            owner_username=owner_username,
         ),
         request,
     ) as handler:
@@ -964,39 +990,14 @@ def get_soft_deleted_attachments(instance: Instance) -> list[Attachment]:
     """
     Soft delete replaced attachments when editing a submission
     """
-    # Retrieve all media questions of Xform
-    media_question_xpaths = get_xform_media_question_xpaths(instance.xform)
 
-    # If XForm does not have any media fields, do not go further
-    if not media_question_xpaths:
+    basenames = get_submission_media_basenames(instance)
+
+    if basenames is None:
+        # There is nothing to compare the attachments against. An empty set
+        # would let the loop below soft delete every one of them, `None` leaves
+        # them alone
         return []
-
-    # Parse instance XML to get the basename of each file of the updated
-    # submission
-    xml_parsed = fromstring_preserve_root_xmlns(instance.xml)
-    basenames = []
-
-    for media_question_xpath in media_question_xpaths:
-        root_name, xpath_without_root = media_question_xpath.split('/', 1)
-        try:
-            assert root_name == xml_parsed.tag
-        except AssertionError:
-            logging.warning(
-                'Instance XML root tag name does not match with its form'
-            )
-
-        # With repeat groups, several nodes can have the same XPath. We
-        # need to retrieve all of them
-        questions = xml_parsed.findall(xpath_without_root)
-        for question in questions:
-            try:
-                basename = question.text
-            except AttributeError:
-                raise XPathNotFoundException
-
-            # Only keep non-empty fields
-            if basename:
-                basenames.append(normalize_nfc(basename))
 
     # Update Attachment objects to hide them if they are not used anymore.
     # We do not want to delete them until the instance itself is deleted.
@@ -1004,49 +1005,103 @@ def get_soft_deleted_attachments(instance: Instance) -> list[Attachment]:
     # If the new attachment has the same basename as an existing one but
     # different content, update the existing one.
 
-    # FIXME Temporary hack to leave background-audio files and audit files alone
-    #  Bug comes from `get_xform_media_question_xpaths()`
+    # Two kinds of files are never matched against a question:
+    # - the files of an encrypted submission, whose XML is an envelope that
+    #   lists them outside of any question;
+    # - the audit, which pyxform places under `meta/` while the `$xpath` of a
+    #   KPI form version leaves `meta/` out, so a version other than the
+    #   deployed one would never find it. Its name is always `audit.csv`
     queryset = (
         Attachment.objects.filter(instance=instance)
         .exclude(
             Q(media_file_basename__endswith='.enc')
             | Q(media_file_basename='audit.csv')
-            | Q(
-                media_file_basename__regex=r'^\d{10,}\.(m4a|amr)$'
-            )  # background audio file by Collect
-            | Q(
-                media_file_basename__regex=r'^background-audio-\d{8}_\d{6}\.webm$'
-            )  # background audio file by Enketo
         )
         .order_by('-id')
     )
 
-    latest_attachments, remaining_attachments_ids = [], []
+    attachments_to_soft_delete = {}
     basename_set = set(basenames)
     for attachment in queryset:
         # Legacy rows may be stored in NFD; normalize both sides before comparing
         normalized_basename = normalize_nfc(attachment.media_file_basename)
         if normalized_basename in basename_set:
-            latest_attachments.append(attachment)
             basename_set.remove(normalized_basename)
         else:
-            remaining_attachments_ids.append(attachment.id)
-    remaining_attachments = queryset.filter(id__in=remaining_attachments_ids)
-    soft_deleted_attachments = list(remaining_attachments)
+            attachments_to_soft_delete[attachment.id] = attachment
 
+    if not attachments_to_soft_delete:
+        return []
+
+    # Return only the attachments this `UPDATE` actually soft-deleted. Between
+    # the loop above and this `UPDATE`, another request may have moved one of
+    # them to the trash. The trash already subtracted its size from the storage
+    # counter, and the `UPDATE` skips it because it is no longer active.
+    # Returning it anyway would make the caller subtract its size a second time.
+    #
     # The query below updates only the database records, not the in-memory
     # `Attachment` objects.
     # As a result, the `deleted_at` attribute of `Attachment` objects remains `None`
     # in memory after the update.
     # This behavior is necessary to allow the signal to handle file deletion from
     # storage.
-    remaining_attachments.update(
-        date_modified=dj_timezone.now(),
-        deleted_at=dj_timezone.now(),
+    now = dj_timezone.now()
+    changed_rows = Attachment.objects.filter(
+        id__in=list(attachments_to_soft_delete)
+    ).update_returning(
+        fields=['id'],
+        date_modified=now,
+        deleted_at=now,
         delete_status=AttachmentDeleteStatus.SOFT_DELETED,
     )
 
-    return soft_deleted_attachments
+    return [attachments_to_soft_delete[row['id']] for row in changed_rows]
+
+
+def get_submission_media_basenames(
+    instance: Instance, xform_media_question_xpaths: list[str] = None
+) -> Union[set[str], None]:
+    """
+    Return the file names a submission references at its media questions,
+    across every form version it has been through, normalized to NFC.
+
+    `None` means the question cannot be asked of this submission: the form holds
+    no media question, or the XForm's `ref` attributes gave nothing usable. An
+    empty set means it was asked and the submission references no file. The
+    difference is what `get_soft_deleted_attachments()` reads it by, an empty
+    set being an order to soft delete every attachment of the submission.
+
+    `xform_media_question_xpaths` lets a caller walking many submissions of the
+    same project memoize `get_xform_media_question_xpaths()`, which parses the
+    whole form on every call.
+    """
+
+    if xform_media_question_xpaths is None:
+        # This runs for every single submission, so leave before parsing
+        # anything when the form has no media field. That is also the right
+        # answer for a form that dropped its only media question in a later
+        # version
+        xform_media_question_xpaths = get_xform_media_question_xpaths(instance.xform)
+
+    if not xform_media_question_xpaths:
+        return None
+
+    # Parse instance XML to get the basename of each file of the submission,
+    # and the form versions it has been through
+    xml_parsed = fromstring_preserve_root_xmlns(instance.xml)
+
+    # Add the media questions of the other form versions the submission has
+    # been through
+    media_question_xpaths = _get_submission_media_question_xpaths(
+        instance, xml_parsed, xform_media_question_xpaths
+    )
+
+    if not media_question_xpaths:
+        # Stripping the root node off the XForm's `ref` attributes left nothing
+        # usable
+        return None
+
+    return set(_get_basenames_from_xml(xml_parsed, media_question_xpaths))
 
 
 # Metadata nodes that carry no distinguishing power when routing a submission to
@@ -1066,7 +1121,7 @@ _COMMON_INSTANCE_FIELDS = frozenset(
     {
         'formhub',
         'meta',
-        '__version__',
+        common_tags.VERSION,
         'start',
         'end',
         'today',
@@ -1106,6 +1161,33 @@ def _exclude_common_paths(paths: set) -> set:
     }
 
 
+def _get_basenames_from_xml(
+    xml_parsed: ET.Element, media_question_xpaths: list[str]
+) -> list[str]:
+    """
+    Return the non-empty values a submission holds at the given media question
+    XPaths, normalized to NFC.
+    """
+
+    basenames = []
+
+    for media_question_xpath in media_question_xpaths:
+        # With repeat groups, several nodes can have the same XPath. We
+        # need to retrieve all of them
+        questions = xml_parsed.findall(media_question_xpath)
+        for question in questions:
+            try:
+                basename = question.text
+            except AttributeError:
+                raise XPathNotFoundException
+
+            # Only keep non-empty fields
+            if basename:
+                basenames.append(normalize_nfc(basename))
+
+    return basenames
+
+
 def _get_instance(
     request: 'rest_framework.request.Request',
     xml: str,
@@ -1134,7 +1216,9 @@ def _get_instance(
             uuid=old_uuid,
             root_uuid=instance.root_uuid,
         )
-        instance.xml = xml
+        # The record being edited is already in memory, so its version history
+        # costs nothing to read and is trusted over the incoming XML
+        instance.xml = add_form_versions(xml, xform, previous_xml=instance.xml)
         instance.uuid = new_uuid
     else:
         get_user = (
@@ -1157,7 +1241,7 @@ def _get_instance(
         # Avoid `Instance.objects.create()` so that we can set a Python-only
         # attribute, `defer_counting`, before saving
         instance = Instance()
-        instance.xml = xml
+        instance.xml = add_form_versions(xml, xform)
         instance.user = submitted_by
         instance.status = status
         instance.xform = xform
@@ -1211,6 +1295,32 @@ def _get_instance_from_deprecated_id(
     return instance, old_uuid
 
 
+def _get_other_form_version_uids(
+    instance: Instance, xml_parsed: ET.Element
+) -> list[str]:
+    """
+    Return the uids of the form versions a submission has been through, minus
+    the one currently deployed, which the XForm already describes.
+    """
+
+    form_versions, submission_version = _get_form_versions(xml_parsed)
+    if submission_version and submission_version not in form_versions:
+        form_versions.append(submission_version)
+
+    if not form_versions:
+        # A submission carrying no version at all, collected before KPI started
+        # stamping `__version__`. Nothing places it in time
+        return []
+
+    deployed_version_uid = instance.xform.deployed_version_uid
+
+    return [
+        version_uid
+        for version_uid in form_versions
+        if version_uid != deployed_version_uid
+    ]
+
+
 def _get_submission_field_paths(xml: str) -> set:
     """
     Return a submission's field XPaths, relative to its root node, with the
@@ -1220,6 +1330,58 @@ def _get_submission_field_paths(xml: str) -> set:
     root = clean_and_parse_xml(xml).documentElement
 
     return _exclude_common_paths(_collect_element_paths(root))
+
+
+def _get_submission_media_question_xpaths(
+    instance: Instance,
+    xml_parsed: ET.Element,
+    xform_media_question_xpaths: list[str],
+) -> list[str]:
+    """
+    Return the media question XPaths a submission may hold a file under,
+    relative to its root node.
+
+    `get_xform_media_question_xpaths()` only describes the deployed version. A
+    submission collected with an older one holds its files under names that
+    version may no longer know, and an unmatched attachment is soft deleted
+    right after being saved. The versions recorded by `add_form_versions()`
+    close that gap; they are added, never substituted, so a wider list can only
+    spare attachments.
+    """
+
+    xpaths = []
+
+    for media_question_xpath in xform_media_question_xpaths:
+        # A `ref` attribute carries the root node, e.g. `myform/group/photo`,
+        # whereas the submission tree is searched from under the root. The
+        # XPaths coming from KPI below already have that shape
+        root_name, _, xpath_without_root = media_question_xpath.partition('/')
+        if root_name != xml_parsed.tag:
+            logging.warning('Instance XML root tag name does not match with its form')
+
+        if xpath_without_root and xpath_without_root not in xpaths:
+            xpaths.append(xpath_without_root)
+
+    version_uids = _get_other_form_version_uids(instance, xml_parsed)
+    if not version_uids:
+        # Nothing the XForm has not already described, which is the case for
+        # the vast majority of submissions. Neither the asset nor its cache is
+        # touched
+        return xpaths
+
+    asset = instance.xform.asset
+    if asset.pk is None:
+        # Every XForm belongs to an asset, but `XForm.asset` hands back an
+        # unsaved placeholder when `kpi_asset_uid` does not resolve, and
+        # querying its versions would raise. Keep the XForm's own answer rather
+        # than fail a submission over it
+        return xpaths
+
+    for xpath in asset.get_attachment_xpaths_from_version_uids(version_uids):
+        if xpath not in xpaths:
+            xpaths.append(xpath)
+
+    return xpaths
 
 
 def _get_xform_template_field_paths(xform_xml: str) -> set:
@@ -1276,6 +1438,41 @@ def _has_edit_xform_permission(
         return getattr(request.user, 'has_partial_perms', False)
 
     return False
+
+
+def _get_form_versions(xml_parsed: ET.Element) -> tuple[list[str], str | None]:
+    """
+    Return what a parsed submission already says about form versions.
+
+    The first item is the history accumulated in `meta/formVersions`, oldest
+    first, empty when the submission has never spanned two versions. The second
+    is the single version the client declared in `__version__`, `None` when the
+    submission carries no such node.
+
+    Both come from the client, and `ElementTree` hands them over with their
+    entities decoded, so anything that does not look like a uid is discarded.
+    Otherwise `_write_form_versions()` would interpolate markup straight back
+    into the document and leave it malformed.
+    """
+
+    form_versions = []
+    submission_version = None
+
+    form_versions_element = xml_parsed.find(common_tags.META_FORM_VERSIONS)
+    if form_versions_element is not None and form_versions_element.text:
+        form_versions = [
+            uid
+            for uid in form_versions_element.text.split()
+            if version_uid_regex.match(uid)
+        ]
+
+    version = xml_parsed.find(common_tags.VERSION)
+    if version is not None and version.text:
+        candidate = version.text.strip()
+        if version_uid_regex.match(candidate):
+            submission_version = candidate
+
+    return form_versions, submission_version
 
 
 def _update_mongo_for_xform(xform, only_update_missing=True):

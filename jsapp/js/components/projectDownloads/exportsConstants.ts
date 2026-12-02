@@ -41,7 +41,7 @@ export const EXPORT_FORMATS: {
 } = Object.freeze({
   // Unchecked wisdom from old component:
   // > The value of `formpack.constants.UNTRANSLATED` is `null` which is the same as `_default`
-  _default: { value: '_default', label: t('Labels') },
+  _default: { value: '_default', label: t('Question & choice labels') },
   // Unchecked wisdom from old component:
   // > The value of `formpack.constants.UNSPECIFIED_TRANSLATION` is `false` which is the same as `_xml`
   //
@@ -49,7 +49,7 @@ export const EXPORT_FORMATS: {
   // > Exports previously used `xml` (no underscore) for this, which works so
   // > long as the form has no language called `xml`. We shouldn't bank on that:
   // > https://en.wikipedia.org/wiki/Malaysian_Sign_Language
-  _xml: { value: '_xml', label: t('XML values and headers') },
+  _xml: { value: '_xml', label: t('Question & choice names') },
 })
 
 export type ExportMultiOptionName = 'details' | 'summary' | 'both'
@@ -99,9 +99,18 @@ export const DEFAULT_EXPORT_SETTINGS = Object.freeze({
   GROUP_SEPARATOR: '/',
   INCLUDE_ALL_VERSIONS: true,
   INCLUDE_GROUPS: false,
-  SAVE_CUSTOM_EXPORT: false,
   // by default all rows should be selected, but we can't know the asset rows
   // here, so the set will be empty, and the component using
   // DEFAULT_EXPORT_SETTINGS is responsible to fill it up
   SELECTED_ROWS: new Set(),
 })
+
+/**
+ * Shared layout for the exports list and the synchronous exports table, so
+ * their columns line up on the downloads page. Relative column weights, in
+ * order: type, name, date, language, include groups, multiple versions,
+ * actions. The actions weight keeps the two icon buttons fitting at the
+ * minimum width.
+ */
+export const EXPORTS_TABLE_COLUMN_WEIGHTS = [1.5, 4.5, 2, 2.5, 1.5, 1.5, 2.2]
+export const EXPORTS_TABLE_MIN_WIDTH = 700

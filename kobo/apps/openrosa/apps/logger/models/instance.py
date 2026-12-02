@@ -22,19 +22,16 @@ from kobo.apps.openrosa.apps.logger.xform_instance_parser import (
     clean_and_parse_xml,
     get_root_uuid_from_xml,
     get_uuid_from_xml,
+    strip_form_versions,
 )
 from kobo.apps.openrosa.libs.utils.common_tags import (
-    ATTACHMENTS,
     GEOLOCATION,
-    ID,
     MONGO_STRFTIME,
     SUBMISSION_TIME,
     SUBMITTED_BY,
-    UUID,
     XFORM_ID_STRING,
 )
 from kobo.apps.openrosa.libs.utils.model_tools import set_uuid
-from kobo.apps.openrosa.libs.utils.viewer_tools import get_mongo_userform_id
 from kpi.models.abstract_models import AbstractTimeStampedModel
 from kpi.utils.hash import calculate_hash
 
@@ -229,9 +226,10 @@ class Instance(AbstractTimeStampedModel):
 
     def _populate_xml_hash(self):
         """
-        Populate the `xml_hash` attribute of this `Instance` based on the content of the `xml`
-        attribute.
+        Populate the `xml_hash` attribute of this `Instance` based on the content of the
+        `xml` attribute.
         """
+
         self.xml_hash = self.get_hash(self.xml)
 
     @classmethod
@@ -307,22 +305,6 @@ class Instance(AbstractTimeStampedModel):
             else self._parser.to_dict()
         )
 
-    def get_full_dict(self):
-        # TODO should we store all of these in the JSON no matter what?
-        d = self.json
-        data = {
-            UUID: self.uuid,
-            ID: self.id,
-            self.USERFORM_ID: get_mongo_userform_id(self.xform, self.user.username),
-            ATTACHMENTS: [a.media_file.name for a in
-                          self.attachments.all()],
-            self.STATUS: self.status,
-        }
-
-        d.update(data)
-
-        return d
-
     def get_root_node(self):
         self._set_parser()
         return self._parser.get_root_node()
@@ -334,9 +316,18 @@ class Instance(AbstractTimeStampedModel):
     @staticmethod
     def get_hash(input_string: str) -> str:
         """
-        Compute the SHA256 hash of the given string. A wrapper to standardize hash computation.
+        Compute the SHA256 hash of the given string. A wrapper to standardize hash
+        computation.
+
+        `meta/formVersions` is stripped first. The server adds that node after
+        the client payload has been hashed, so leaving it in would make the hash
+        depend on which form version happened to be deployed at the time.
+        Stripping here rather than at each call site keeps every path that
+        recomputes `xml_hash`, maintenance commands included, in agreement with
+        the duplicate detection in `logger_tools.create_instance()`.
         """
-        return calculate_hash(input_string, 'sha256')
+
+        return calculate_hash(strip_form_versions(input_string), 'sha256')
 
     @property
     def point(self):

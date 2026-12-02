@@ -10,10 +10,11 @@ import {
   useOrganizationsInvitesPartialUpdate,
   useOrganizationsInvitesRetrieve,
 } from '#/api/react-query/user-team-organization-usage'
+import { useLogout } from '#/auth/useLogout'
 import Alert from '#/components/common/alert'
 import LoadingSpinner from '#/components/common/loadingSpinner'
 import envStore from '#/envStore'
-import { useSession } from '#/stores/useSession'
+import { useProfile } from '#/stores/useProfile'
 import { notify, sleep } from '#/utils'
 
 /**
@@ -24,7 +25,8 @@ import { notify, sleep } from '#/utils'
  */
 export default function OrgInviteModal(props: { orgId: string; inviteId: string; onUserResponse: () => void }) {
   const [isModalOpen, setIsModalOpen] = useState(true)
-  const session = useSession()
+  const profile = useProfile()
+  const logout = useLogout()
 
   // We use `mmoLabel` as fallback until `organization_name` is available at the endpoint
   const mmoLabel = getSimpleMMOLabel(envStore.data, subscriptionStore.activeSubscriptions[0])
@@ -36,16 +38,16 @@ export default function OrgInviteModal(props: { orgId: string; inviteId: string;
   const orgInvitesPatch = useOrganizationsInvitesPartialUpdate({
     mutation: {
       onMutate: (variables) => {
-        if (!('status' in variables.data)) return // just a typeguard, should never happen.
+        if (!variables.data || !('status' in variables.data)) return // just a typeguard, should never happen.
         setUserResponseType(variables.data.status)
       },
       onSuccess: async (_data, variables, _context) => {
-        if (!('status' in variables.data)) return // just a typeguard, should never happen.
+        if (!variables.data || !('status' in variables.data)) return // just a typeguard, should never happen.
 
         if (variables.data.status === InviteStatusChoicesEnum.accepted) {
           setAwaitingDataRefresh(true)
           await sleep(1000) // Give it a second to allow for initial backend data transfers
-          session.refreshAccount() // refresh session to refresh org data and project list
+          profile.refreshAccount() // refresh org data and project list
           notify(t('Invitation successfully accepted'))
         } else {
           notify(t('Invitation successfully declined'))
@@ -76,8 +78,8 @@ export default function OrgInviteModal(props: { orgId: string; inviteId: string;
     })
   }
 
-  const handleSignOut = () => {
-    session.logOut()
+  async function handleSignOut() {
+    await logout.mutateAsync()
   }
 
   let content: React.ReactNode = null

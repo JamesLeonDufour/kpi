@@ -113,7 +113,7 @@ describe('translations hack', () => {
       )
     })
 
-    it("should add base survey's default language if survey doesn't have it", () => {
+    it("should leave the base survey's default language empty if the survey doesn't have it", () => {
       const test = {
         baseSurvey: { _initialParams: { translations_0: 'English (en)' } },
         survey: [
@@ -125,10 +125,12 @@ describe('translations hack', () => {
         translations: ['Francais (fr)', 'Polski (pl)'],
         translated: ['label'],
       }
+      // Imported languages are appended, and the slot the survey says nothing in stays blank. It used to get a copy
+      // of the imported label, which reads like a real translation.
       const target = {
         survey: [
           {
-            label: ['welcome_message', 'Allo', 'Cześć'],
+            label: [null, 'Allo', 'Cześć'],
             name: 'welcome_message',
           },
         ],
@@ -140,12 +142,12 @@ describe('translations hack', () => {
       )
     })
 
-    it('should add null language if base survey has no translations but survey does', () => {
+    it('should keep an empty imported value empty', () => {
       const test = {
-        baseSurvey: { _initialParams: {} },
+        baseSurvey: { _initialParams: { translations_0: 'English (en)' } },
         survey: [
           {
-            label: ['Allo', 'Cześć'],
+            label: [null, 'Cześć'],
             name: 'welcome_message',
           },
         ],
@@ -155,15 +157,144 @@ describe('translations hack', () => {
       const target = {
         survey: [
           {
-            label: ['welcome_message', 'Allo', 'Cześć'],
+            label: [null, null, 'Cześć'],
             name: 'welcome_message',
           },
         ],
         translations: [null, 'Francais (fr)', 'Polski (pl)'],
+        translations_0: 'English (en)',
       }
       expect(nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey)).to.deep.equal(
         target,
       )
+    })
+
+    it('should move every value to the slot its own language holds in the base survey', () => {
+      // The old reorder only pulled the default language to the front, so `fr` landed in the `Portugues (pt)` slot
+      const test = {
+        baseSurvey: {
+          _initialParams: { translations_0: 'English (en)', translations: [null, 'Espanol (es)', 'Portugues (pt)'] },
+        },
+        survey: [{ label: ['en', 'es', 'fr', 'pl'], name: 'welcome_message' }],
+        choices: [{ list_name: 'fruits', name: 'apple', label: ['en', 'es', 'fr', 'pl'] }],
+        translations: ['English (en)', 'Espanol (es)', 'Francais (fr)', 'Polski (pl)'],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [{ label: ['en', 'es', null, 'fr', 'pl'], name: 'welcome_message' }],
+        choices: [{ list_name: 'fruits', name: 'apple', label: ['en', 'es', null, 'fr', 'pl'] }],
+        translations: [null, 'Espanol (es)', 'Portugues (pt)', 'Francais (fr)', 'Polski (pl)'],
+        translations_0: 'English (en)',
+      }
+      expect(
+        nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey, test.choices),
+      ).to.deep.equal(target)
+    })
+
+    it("should ignore the survey's language when the base survey has none of its own", () => {
+      // Unnamed labels live in the plain `label` column, and an unnamed language among named ones won't load. So the
+      // imported values share that slot and the name is dropped - naming the form's default is the user's call.
+      const test = {
+        baseSurvey: { _initialParams: {} },
+        survey: [
+          {
+            label: ['Allo', 'Cześć'],
+            name: 'welcome_message',
+          },
+        ],
+        choices: [{ list_name: 'greetings', name: 'hi', label: ['Salut', 'Cześć'] }],
+        translations: ['Francais (fr)', 'Polski (pl)'],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [
+          {
+            label: ['Allo'],
+            name: 'welcome_message',
+          },
+        ],
+        choices: [{ list_name: 'greetings', name: 'hi', label: ['Salut'] }],
+        translations: [null],
+      }
+      expect(
+        nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey, test.choices),
+      ).to.deep.equal(target)
+    })
+
+    it('should ignore a single named language too when base survey has none', () => {
+      const test = {
+        baseSurvey: { _initialParams: {} },
+        survey: [{ label: ['Allo'], name: 'welcome_message' }],
+        translations: ['Francais (fr)'],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [{ label: ['Allo'], name: 'welcome_message' }],
+        translations: [null],
+      }
+      expect(nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey)).to.deep.equal(
+        target,
+      )
+    })
+
+    it("should leave a survey without its own language alone, whatever the base survey's default is", () => {
+      const test = {
+        baseSurvey: { _initialParams: { translations_0: 'English (en)' } },
+        survey: [{ label: ['Hello'], name: 'welcome_message' }],
+        translations: [null],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [{ label: ['Hello'], name: 'welcome_message' }],
+        translations: [null],
+      }
+      expect(nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey)).to.deep.equal(
+        target,
+      )
+    })
+
+    it('should reorder choices alongside the survey', () => {
+      const test = {
+        baseSurvey: { _initialParams: { translations_0: 'English (en)' } },
+        survey: [{ label: ['Allo', 'Hello'], name: 'welcome_message' }],
+        choices: [
+          { list_name: 'fruits', name: 'apple', label: ['Pomme', 'Apple'] },
+          { list_name: 'fruits', name: 'pear', label: ['Poire', 'Pear'] },
+        ],
+        translations: ['Francais (fr)', 'English (en)'],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [{ label: ['Hello', 'Allo'], name: 'welcome_message' }],
+        choices: [
+          { list_name: 'fruits', name: 'apple', label: ['Apple', 'Pomme'] },
+          { list_name: 'fruits', name: 'pear', label: ['Pear', 'Poire'] },
+        ],
+        translations: [null, 'Francais (fr)'],
+        translations_0: 'English (en)',
+      }
+      expect(
+        nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey, test.choices),
+      ).to.deep.equal(target)
+    })
+
+    it("should leave the default slot of both sheets empty when the base survey's default language is missing", () => {
+      const test = {
+        baseSurvey: { _initialParams: { translations_0: 'Deutsch (de)' } },
+        survey: [{ label: ['Allo', 'Cześć'], name: 'welcome_message' }],
+        choices: [{ list_name: 'fruits', name: 'apple', label: ['Pomme', 'Jabłko'] }],
+        translations: ['Francais (fr)', 'Polski (pl)'],
+        translated: ['label'],
+      }
+      const target = {
+        survey: [{ label: [null, 'Allo', 'Cześć'], name: 'welcome_message' }],
+        choices: [{ list_name: 'fruits', name: 'apple', label: [null, 'Pomme', 'Jabłko'] }],
+        translations: [null, 'Francais (fr)', 'Polski (pl)'],
+        translations_0: 'Deutsch (de)',
+      }
+      expect(
+        nullifyTranslations(test.translations, test.translated, test.survey, test.baseSurvey, test.choices),
+      ).to.deep.equal(target)
     })
 
     it('should do nothing if neither base survey nor survey have translations', () => {
@@ -218,6 +349,7 @@ describe('translations hack', () => {
             default_language: 'English (en)',
           },
         ],
+        translations: ['English (en)'],
       })
       expect(unnullifyTranslations(test.surveyDataJSON, test.assetContent)).to.deep.equal(target)
     })
@@ -248,6 +380,7 @@ describe('translations hack', () => {
         }),
         assetContent: {
           translated: ['label'],
+          translations: [null, 'Polski (pl)'],
           translations_0: 'English (en)',
         },
       }
@@ -272,6 +405,8 @@ describe('translations hack', () => {
             default_language: 'English (en)',
           },
         ],
+        // The nullified first slot is the form's default language, so the saved list names it
+        translations: ['English (en)', 'Polski (pl)'],
       })
       expect(unnullifyTranslations(test.surveyDataJSON, test.assetContent)).to.deep.equal(target)
     })
@@ -320,6 +455,7 @@ describe('translations hack', () => {
             default_language: 'English (en)',
           },
         ],
+        translations: ['English (en)'],
       })
       expect(unnullifyTranslations(test.surveyDataJSON, test.assetContent)).to.deep.equal(target)
     })
@@ -357,6 +493,7 @@ describe('translations hack', () => {
             style: 'theme-grid',
           },
         ],
+        translations: ['English (en)'],
       })
       expect(unnullifyTranslations(test.surveyDataJSON, test.assetContent)).to.deep.equal(target)
     })

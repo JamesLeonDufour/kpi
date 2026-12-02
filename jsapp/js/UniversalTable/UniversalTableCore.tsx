@@ -1,5 +1,4 @@
-import { type CSSProperties, type default as React, useCallback, useEffect, useRef, useState } from 'react'
-
+import { Text } from '@mantine/core'
 import {
   type CellContext,
   type Column,
@@ -11,6 +10,7 @@ import {
   useReactTable,
 } from '@tanstack/react-table'
 import cx from 'classnames'
+import { type CSSProperties, type default as React, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Select from '#/components/common/Select'
 import Button from '#/components/common/button'
 import LoadingSpinner from '#/components/common/loadingSpinner'
@@ -65,6 +65,11 @@ interface UniversalTableProps<DataItem> {
   isSpinnerVisible?: boolean
   /** Maximum height of the table container. Setting this enables internal scrolling. */
   maxHeight?: number | string
+  /**
+   * To display contextual empty message when zero rows. Falls back to a generic message, so a table never renders as
+   * a bare header. Suppressed while the spinner is up, because "nothing here" would be a lie mid-fetch.
+   */
+  emptyMessage?: React.ReactNode
   /** Optional component to render inside a tfoot row at the bottom of the table. Useful for infinite scroll triggers. */
   bottomContent?: React.ReactNode
   // PAGINATION
@@ -167,20 +172,24 @@ export default function UniversalTableCore<DataItem>(props: UniversalTableProps<
     }
   }
 
-  const columns = props.columns.map((columnDef) => {
-    return {
-      accessorKey: columnDef.key,
-      header: () => columnDef.label,
-      cell: (cellProps: CellContext<DataItem, string>) => {
-        if (columnDef.cellFormatter) {
-          return columnDef.cellFormatter(cellProps.row.original, cellProps.row.index)
-        } else {
-          return cellProps.renderValue()
-        }
-      },
-      size: columnDef.size || DEFAULT_COLUMN_SIZE.size,
-    }
-  })
+  // `flexRender` treats `header` and `cell` as component types, so fresh functions on every
+  // render would remount every cell (and drop focus from any input inside one).
+  const columns = useMemo(
+    () =>
+      props.columns.map((columnDef) => ({
+        accessorKey: columnDef.key,
+        header: () => columnDef.label,
+        cell: (cellProps: CellContext<DataItem, string>) => {
+          if (columnDef.cellFormatter) {
+            return columnDef.cellFormatter(cellProps.row.original, cellProps.row.index)
+          } else {
+            return cellProps.renderValue()
+          }
+        },
+        size: columnDef.size || DEFAULT_COLUMN_SIZE.size,
+      })),
+    [props.columns],
+  )
 
   // Lookup of which columns flex, keyed by column id (i.e. the user-facing
   // `key` we pass through as `accessorKey`).
@@ -360,6 +369,14 @@ export default function UniversalTableCore<DataItem>(props: UniversalTableProps<
             ))}
           </thead>
           <tbody>
+            {!props.isSpinnerVisible && table.getRowModel().rows.length === 0 && (
+              <tr>
+                <td className={styles.emptyMessageCell} colSpan={columns.length}>
+                  <Text>{props.emptyMessage || t('There is no data to display.')}</Text>
+                </td>
+              </tr>
+            )}
+
             {table.getRowModel().rows.map((row) => (
               <tr key={row.id}>
                 {row.getVisibleCells().map((cell) => (

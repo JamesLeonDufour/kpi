@@ -2,7 +2,6 @@ import json
 import os
 import re
 from copy import deepcopy
-from io import BytesIO
 from xml.sax.saxutils import escape as xml_escape
 
 from django.apps import apps
@@ -11,12 +10,13 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import models
 from django.urls import reverse
 from django.utils.encoding import smart_str
+from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as t
 from taggit.managers import TaggableManager
 
 from kobo.apps.kobo_auth.shortcuts import User
 from kobo.apps.openrosa.apps.logger.exceptions import XLSFormError
-from kobo.apps.openrosa.koboform.pyxform_utils import convert_csv_to_xls
+from kobo.apps.openrosa.libs.utils.common_tags import VERSION
 from kpi.deployment_backends.kc_access.storage import (
     default_kobocat_storage as default_storage,
 )
@@ -142,14 +142,6 @@ class XForm(AbstractTimeStampedModel):
 
         return getattr(self, '_cached_asset')
 
-    @property
-    def can_be_replaced(self):
-        if hasattr(self.submission_count, '__call__'):
-            num_submissions = self.submission_count()
-        else:
-            num_submissions = self.submission_count
-        return num_submissions == 0
-
     def data_dictionary(self, use_cache: bool = False):
         # When the XForm is already in memory (e.g. fetched via `select_related`), and
         # with `use_cache=True`, `data_dictionary()` builds the `DataDictionary`
@@ -163,6 +155,47 @@ class XForm(AbstractTimeStampedModel):
         xform_dict = deepcopy(self.__dict__)
         xform_dict = {key: val for key, val in xform_dict.items() if key in fields}
         return DataDictionary(**xform_dict)
+
+    @cached_property
+    def deployed_version_uid(self) -> str | None:
+        """
+        Return the KPI `AssetVersion` uid this XForm was generated from.
+
+        KPI appends a `__version__` calculate row when it deploys a form (see
+        `kpi.mixins.xls_exportable.XlsExportable.to_xlsx_io`), so the uid is
+        baked into `self.json` as the calculation of that row.
+
+        Forms deployed before that row existed fall back to the asset's latest
+        deployed version, so `None` is left for the few rows that sidestep the
+        deploy path entirely.
+
+        Only top-level children are scanned on purpose: KPI always appends the
+        row at the end of the survey sheet, and a question sharing that name
+        inside a group would be a user-defined field, not the version.
+        """
+
+        try:
+            children = json.loads(self.json)['children']
+        except (ValueError, TypeError, KeyError):
+            children = []
+
+        for child in children:
+            if child.get('name') != VERSION:
+                continue
+            # pyxform stores the calculation as an XPath string literal,
+            # e.g. `"'vGcztYhnRo9CCLv7biByAt'"`
+            calculation = child.get('bind', {}).get('calculate', '')
+            if version_uid := calculation.strip("'"):
+                return version_uid
+
+        if not self.kpi_asset_uid:
+            return None
+
+        asset = self.asset
+        if asset.pk is None:
+            return None
+
+        return asset.latest_deployed_version_uid
 
     def file_name(self):
         return self.id_string + '.xml'
@@ -189,10 +222,6 @@ class XForm(AbstractTimeStampedModel):
         Matches what's returned by the KC API
         """
         return f'md5:{self.md5_hash}'
-
-    @classmethod
-    def public_forms(cls):
-        return cls.objects.filter(shared=True)
 
     def save(self, *args, **kwargs):
         self._set_title()
@@ -311,18 +340,3 @@ class XForm(AbstractTimeStampedModel):
             self.xml = title_pattern.sub('<h:title>%s</h:title>' % title_xml, self.xml)
 
         self.title = title_xml
-
-    def _xls_file_io(self):
-        """
-        Pulls the xls file from remote storage
-
-        this should be used sparingly
-        """
-        file_path = self.xls.name
-
-        if file_path != '' and default_storage.exists(file_path):
-            with default_storage.open(file_path) as ff:
-                if file_path.endswith('.csv'):
-                    return convert_csv_to_xls(ff.read())
-                else:
-                    return BytesIO(ff.read())

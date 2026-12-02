@@ -1,18 +1,24 @@
 from concurrent.futures import TimeoutError
 from unittest.mock import MagicMock, patch
 
+import pytest
 from constance.test import override_config
 from django.core.cache import cache
 from django.test import TestCase
 from google.api_core.exceptions import GoogleAPIError, InvalidArgument
 
+from kobo.apps.languages.exceptions import LanguageNotSupported
+from kobo.apps.organizations.constants import UsageType
 from kobo.apps.subsequences.integrations.google.google_translate import (
     GoogleTranslationService,
 )
-from kobo.apps.subsequences.integrations.google.rate_limit import (
-    GoogleServiceRateLimitExceeded,
-)
+from kobo.apps.subsequences.integrations.rate_limit import ServiceRateLimitExceeded
+from kpi.exceptions import UsageLimitExceededException
 from kpi.models import Asset
+
+# What `process_data()` is told about the run. A translation saves no version
+# upfront, so it is never told about a launch
+RUN = {'version_uuid': None, 'is_launch': False}
 
 
 class TestGoogleTranslate(TestCase):
@@ -61,6 +67,62 @@ class TestGoogleTranslate(TestCase):
         ASR_MT_GOOGLE_PROJECT_ID='abc',
         ASR_MT_GOOGLE_REGION='global',
     )
+    def test_usage_limit_is_checked_only_when_a_job_would_start(self):
+        short_text = 'Hello'
+        long_text = 'a' * (GoogleTranslationService.MAX_SYNC_CHARS + 1)
+        cases = [
+            (short_text, None, True),
+            (long_text, None, True),
+            (long_text, 'operations/translate-1', False),
+        ]
+        for content, operation_name, should_refuse in cases:
+            with self.subTest(size=len(content), operation_name=operation_name):
+                service = self._build_service()
+                params = {
+                    'language': 'fr',
+                    '_dependency': {'language': 'en', 'value': content},
+                }
+                with (
+                    patch.object(
+                        service, '_get_source_language_code', return_value='en-US'
+                    ),
+                    patch.object(
+                        service, '_get_translation_language_code', return_value='fr'
+                    ),
+                    patch.object(
+                        service,
+                        '_get_operation_reference',
+                        return_value=operation_name,
+                    ),
+                    patch.object(
+                        service,
+                        '_poll_async_translation',
+                        return_value={'status': 'in_progress'},
+                    ),
+                    patch(
+                        'kobo.apps.subsequences.integrations.google.base'
+                        '.raise_if_usage_limit_exceeded',
+                        side_effect=UsageLimitExceededException,
+                    ) as mock_raise_if_exceeded,
+                ):
+                    if should_refuse:
+                        with pytest.raises(UsageLimitExceededException):
+                            service.process_data('q1', params, **RUN)
+                    else:
+                        service.process_data('q1', params, **RUN)
+
+                if should_refuse:
+                    mock_raise_if_exceeded.assert_called_once_with(
+                        self.asset.owner, UsageType.MT_CHARACTERS
+                    )
+                    service.translate_client.translate_text.assert_not_called()
+                else:
+                    mock_raise_if_exceeded.assert_not_called()
+
+    @override_config(
+        ASR_MT_GOOGLE_PROJECT_ID='abc',
+        ASR_MT_GOOGLE_REGION='global',
+    )
     def test_sync_translation_returns_failed_for_invalid_argument(self):
         """
         Return a structured failure when Google rejects a synchronous
@@ -72,7 +134,9 @@ class TestGoogleTranslate(TestCase):
         )
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 response = service.process_data(
                     'mock_xpath',
                     {
@@ -82,6 +146,7 @@ class TestGoogleTranslate(TestCase):
                             'value': 'Hello',
                         },
                     },
+                    **RUN,
                 )
 
         assert response['status'] == 'failed'
@@ -104,7 +169,9 @@ class TestGoogleTranslate(TestCase):
         operation.result.side_effect = TimeoutError()
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     'begin_google_operation',
@@ -120,6 +187,7 @@ class TestGoogleTranslate(TestCase):
                                     'value': 'Hello ' * 10000,
                                 },
                             },
+                            **RUN,
                         )
 
         cache_key = service._get_cache_key('mock_xpath', 'en-US', 'fr')
@@ -144,7 +212,9 @@ class TestGoogleTranslate(TestCase):
         operation.result.side_effect = GoogleAPIError('temporarily unavailable')
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     'begin_google_operation',
@@ -160,6 +230,7 @@ class TestGoogleTranslate(TestCase):
                                     'value': 'Hello ' * 10000,
                                 },
                             },
+                            **RUN,
                         )
 
         cache_key = service._get_cache_key('mock_xpath', 'en-US', 'fr')
@@ -180,7 +251,9 @@ class TestGoogleTranslate(TestCase):
         cache.set(cache_key, 'operations/translate-1', timeout=300)
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     '_get_operation_payload',
@@ -200,6 +273,7 @@ class TestGoogleTranslate(TestCase):
                                     'value': 'Hello ' * 10000,
                                 },
                             },
+                            **RUN,
                         )
 
         assert response == {'status': 'complete', 'value': 'Bonjour'}
@@ -219,7 +293,9 @@ class TestGoogleTranslate(TestCase):
         cache.set(cache_key, 'operations/translate-1', timeout=300)
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     '_get_operation_payload',
@@ -234,6 +310,7 @@ class TestGoogleTranslate(TestCase):
                                 'value': 'Hello ' * 10000,
                             },
                         },
+                        **RUN,
                     )
 
         assert response == {'status': 'in_progress'}
@@ -254,7 +331,9 @@ class TestGoogleTranslate(TestCase):
         cache.set(cache_key, 'operations/translate-1', timeout=300)
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     '_get_operation_payload',
@@ -269,6 +348,7 @@ class TestGoogleTranslate(TestCase):
                                 'value': 'Hello ' * 10000,
                             },
                         },
+                        **RUN,
                     )
 
         assert response == {'status': 'in_progress'}
@@ -297,7 +377,13 @@ class TestGoogleTranslate(TestCase):
         ASR_MT_GOOGLE_PROJECT_ID='abc',
         ASR_MT_GOOGLE_REGION='global',
     )
-    def test_bulk_action_uid_falls_back_to_cache_when_model_is_unavailable(self):
+    @patch(
+        'kobo.apps.subsequences.integrations.google.base'
+        '.raise_if_usage_limit_exceeded'
+    )
+    def test_bulk_action_uid_falls_back_to_cache_when_model_is_unavailable(
+        self, _mock_raise_if_exceeded
+    ):
         """
         When bulk_action_uid is provided before SubsequenceBulkActionItem exists,
         fall back to cache-based operation tracking instead of failing
@@ -308,7 +394,9 @@ class TestGoogleTranslate(TestCase):
         operation.result.side_effect = TimeoutError()
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch(
                     'kobo.apps.subsequences.integrations.google.google_translate.apps.get_model',  # noqa
                     side_effect=LookupError(),
@@ -329,6 +417,7 @@ class TestGoogleTranslate(TestCase):
                                         'value': 'Hello ' * 10000,
                                     },
                                 },
+                                **RUN,
                             )
 
         cache_key = service._get_cache_key('mock_xpath', 'en-US', 'fr')
@@ -347,16 +436,18 @@ class TestGoogleTranslate(TestCase):
         service = self._build_service()
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch.object(
                     service,
                     'begin_google_operation',
-                    side_effect=GoogleServiceRateLimitExceeded(
+                    side_effect=ServiceRateLimitExceeded(
                         'translate_v3_batch_translate_text',
                         retry_after=1,
                     ),
                 ):
-                    with self.assertRaises(GoogleServiceRateLimitExceeded):
+                    with self.assertRaises(ServiceRateLimitExceeded):
                         service.process_data(
                             'mock_xpath',
                             {
@@ -366,6 +457,7 @@ class TestGoogleTranslate(TestCase):
                                     'value': 'Hello ' * 10000,
                                 },
                             },
+                            **RUN,
                         )
 
         cache_key = service._get_cache_key('mock_xpath', 'en-US', 'fr')
@@ -383,15 +475,17 @@ class TestGoogleTranslate(TestCase):
         service = self._build_service()
 
         with patch.object(service, '_get_source_language_code', return_value='en-US'):
-            with patch.object(service, '_get_target_language_code', return_value='fr'):
+            with patch.object(
+                service, '_get_translation_language_code', return_value='fr'
+            ):
                 with patch(
-                    'kobo.apps.subsequences.integrations.google.google_translate.require_google_service_quota',  # noqa
-                    side_effect=GoogleServiceRateLimitExceeded(
+                    'kobo.apps.subsequences.integrations.google.google_translate.require_service_quota',  # noqa
+                    side_effect=ServiceRateLimitExceeded(
                         'translate_v3_translate_text',
                         retry_after=1,
                     ),
                 ):
-                    with self.assertRaises(GoogleServiceRateLimitExceeded):
+                    with self.assertRaises(ServiceRateLimitExceeded):
                         service.process_data(
                             'mock_xpath',
                             {
@@ -401,6 +495,126 @@ class TestGoogleTranslate(TestCase):
                                     'value': 'Hello',
                                 },
                             },
+                            **RUN,
                         )
 
         service.translate_client.translate_text.assert_not_called()
+
+    @override_config(
+        ASR_MT_GOOGLE_PROJECT_ID='abc',
+        ASR_MT_GOOGLE_REGION='global',
+    )
+    def test_sync_translation_reads_source_from_submission_for_text_question(self):
+        """
+        A text-source translation reads the answer straight from the submission
+        and translates from the source language given with the request
+        """
+
+        service = self._build_service()
+        service.submission['q1'] = 'Hola desde el encuestado'
+        service.translate_client.translate_text.return_value = 'Hello'
+
+        with patch.object(
+            service, '_get_translation_language_code', side_effect=['es', 'en']
+        ) as language_code:
+            with patch.object(service, '_get_source_language_code') as transcription:
+                with patch.object(service, 'update_counters'):
+                    response = service.process_data(
+                        'q1',
+                        {
+                            'language': 'en',
+                            '_dependency': {
+                                '_actionId': 'submission',
+                                'language': 'es',
+                            },
+                        },
+                        **RUN,
+                    )
+
+        assert response == {'status': 'complete', 'value': 'Hello'}
+        # The source code is looked up in the languages Google can translate.
+        # The transcription languages are the wrong list here: nothing was
+        # transcribed
+        assert language_code.call_args_list[0].args == ('es',)
+        transcription.assert_not_called()
+        request = service.translate_client.translate_text.call_args.kwargs['request']
+        assert request['contents'] == ['Hola desde el encuestado']
+        assert request['source_language_code'] == 'es'
+        assert request['target_language_code'] == 'en'
+
+    @override_config(
+        ASR_MT_GOOGLE_PROJECT_ID='abc',
+        ASR_MT_GOOGLE_REGION='global',
+    )
+    def test_text_source_translation_fails_when_submission_answer_missing(self):
+        service = self._build_service()
+
+        response = service.process_data(
+            'q1',
+            {
+                'language': 'fr',
+                '_dependency': {'_actionId': 'submission', 'language': 'en'},
+            },
+            **RUN,
+        )
+
+        assert response['status'] == 'failed'
+        assert 'no text' in response['error'].lower()
+
+    @override_config(
+        ASR_MT_GOOGLE_PROJECT_ID='abc',
+        ASR_MT_GOOGLE_REGION='global',
+    )
+    def test_text_source_translation_fails_for_unsupported_source_language(self):
+        service = self._build_service()
+        service.submission['q1'] = 'Hello'
+
+        with patch.object(
+            service,
+            '_get_translation_language_code',
+            side_effect=LanguageNotSupported('Klingon is not supported'),
+        ):
+            response = service.process_data(
+                'q1',
+                {
+                    'language': 'fr',
+                    '_dependency': {'_actionId': 'submission', 'language': 'tlh'},
+                },
+                **RUN,
+            )
+
+        assert response == {'status': 'failed', 'error': 'Klingon is not supported'}
+        service.translate_client.translate_text.assert_not_called()
+
+    @override_config(
+        ASR_MT_GOOGLE_PROJECT_ID='abc',
+        ASR_MT_GOOGLE_REGION='global',
+    )
+    def test_long_text_source_translation_uses_the_given_source_language(self):
+        # Google's batch API cannot detect the language, so the source language
+        # given with the request is what makes long responses translatable
+        service = self._build_service()
+        service.submission['q1'] = 'a' * (service.MAX_SYNC_CHARS + 1)
+
+        with patch.object(
+            service,
+            '_get_translation_language_code',
+            side_effect=lambda language: language,
+        ):
+            with patch.object(
+                service,
+                '_start_async_translation',
+                return_value={'status': 'in_progress'},
+            ) as start:
+                response = service.process_data(
+                    'q1',
+                    {
+                        'language': 'fr',
+                        '_dependency': {'_actionId': 'submission', 'language': 'es'},
+                    },
+                    **RUN,
+                )
+
+        assert response == {'status': 'in_progress'}
+        # Source and target languages
+        assert start.call_args.args[2:4] == ('es', 'fr')

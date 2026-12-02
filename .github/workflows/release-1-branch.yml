@@ -8,12 +8,10 @@ concurrency:
 
 on:
   workflow_dispatch:
-  schedule:
-    # It's good to deploy early in week:
-    # - In the best case, will QA, tag and deploy on the same Tuesday or Wednesday.
-    # - In an ok case, will QA, tag and deploy on the next Monday-Wednesday.
-    # - In the worst case, the last chance is to deploy on after-next Monday.
-    - cron: '17 5 * * 3'
+
+
+permissions:
+  contents: read
 
 
 jobs:
@@ -24,6 +22,15 @@ jobs:
     outputs:
       current_branch: ${{ steps.branch.outputs.current_branch }}
     steps:
+    - name: validate dispatched from main
+      env:
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        set -xe
+        if [[ "$REF_NAME" != "main" ]]; then
+          echo "::error::This workflow must be run on 'main', not '$REF_NAME'."
+          exit 1
+        fi
     - name: determine current release branch name
       id: branch
       run: |
@@ -53,6 +60,22 @@ jobs:
       with:
         client-id: ${{ secrets.KOBO_BOT_CLIENT_ID }}
         private-key: ${{ secrets.KOBO_BOT_PRIVATE_KEY }}
+    - name: validate branch does not already exist
+      env:
+        NEW_BRANCH: ${{ needs.version.outputs.current_branch }}
+      run: |
+        set +e
+        set -x
+        git ls-remote --exit-code --heads origin "$NEW_BRANCH"
+        STATUS=$?
+        set -e
+        if [[ $STATUS -eq 0 ]]; then
+          echo "::error::Branch '$NEW_BRANCH' already exists."
+          exit 1
+        elif [[ $STATUS -ne 2 ]]; then
+          echo "::error::Failed to check whether branch '$NEW_BRANCH' already exists (git ls-remote exit code $STATUS)."
+          exit 1
+        fi
     - name: create next RC branch
       id: branch
       env:
@@ -78,18 +101,19 @@ jobs:
       with:
         fetch-depth: 0
         fetch-tags: true
-    - uses: linear/linear-release-action@17b8c24f8ceb2b98cabaf1965ff83c55dd596fac # v.0.15.1
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
       id: create
       with:
         access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
         release_version: ${{ needs.version.outputs.current_minor }}
+        name: ${{ needs.version.outputs.current_minor }}
         base_ref: origin/${{ needs.version.outputs.prev_branch }}
-    - uses: linear/linear-release-action@17b8c24f8ceb2b98cabaf1965ff83c55dd596fac # v.0.15.1
+    - uses: linear/linear-release-action@53ad0f863963e7f8e270fba18426bbb55ef55384 # v.0.17.2
       with:
         access_key: ${{ secrets.LINEAR_PIPELINE_KEY_KPI }}
         command: update
         release_version: ${{ needs.version.outputs.current_minor }}
-        stage: "Pending QA"
+        stage: "Pending QA (preview on kf.beta)"
 
 
   qa-issue:
@@ -123,8 +147,9 @@ jobs:
         BODY="${BODY//\$RELEASE_URL/$RELEASE_URL}"
 
         {
-          echo "body<<EOF"
-          echo "${BODY}EOF"
+          echo 'body<<EOF'
+          echo "${BODY}"
+          echo EOF
         } >> "$GITHUB_OUTPUT"
 
     - name: Upsert Linear QA issue
@@ -148,7 +173,7 @@ jobs:
       topic: "${{ needs.version.outputs.current_minor }} release"
       content: |
         :seedling: `${{ needs.version.outputs.current_branch }}` branch created! Checklist:
-        - @*QA* & @*product*: the release window is as long as it takes to tag the release version. If you want to "scrap" this release then ask devs to manually delete the branch.
+        - @*QA* & @*product*: the release window is as long as it takes to tag the release version. If you want to delete this release then run [delete workflow](https://github.com/kobotoolbox/kpi/actions/workflows/release-3-delete.yml) yourself.
 
 
   notify-prev:

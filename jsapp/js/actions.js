@@ -17,24 +17,11 @@ export const actions = {
   submissions: submissionsActions,
 }
 
-actions.navigation = Reflux.createActions(['transitionStart', 'transitionEnd', 'routeUpdate', 'documentTitleUpdate'])
-
-actions.auth = Reflux.createActions({
-  verifyLogin: { children: ['loggedin', 'anonymous', 'failed'] },
-  changePassword: { children: ['completed', 'failed'] },
-  getApiToken: { children: ['completed', 'failed'] },
-})
-
-actions.survey = Reflux.createActions({
-  addExternalItemAtPosition: { children: ['completed', 'failed'] },
-})
-
 actions.resources = Reflux.createActions({
   createImport: { children: ['completed', 'failed'] },
   loadAsset: { children: ['completed', 'failed'] },
   deployAsset: { children: ['completed', 'failed'] },
   setDeploymentActive: { children: ['completed', 'failed'] },
-  createSnapshot: { children: ['completed', 'failed'] },
   cloneAsset: { children: ['completed', 'failed'] },
   deleteAsset: { children: ['completed', 'failed'] },
   createResource: { asyncResult: true },
@@ -104,13 +91,6 @@ actions.resources.createImport.listen((params, onCompleted, onFailed) => {
         onFailed(response)
       }
     })
-})
-
-actions.resources.createSnapshot.listen((details) => {
-  dataInterface
-    .createAssetSnapshot(details)
-    .done(actions.resources.createSnapshot.completed)
-    .fail(actions.resources.createSnapshot.failed)
 })
 
 actions.resources.updateAsset.listen((uid, values, params = {}) => {
@@ -231,32 +211,6 @@ actions.reports.setCustom.listen((assetId, details, crid) => {
     .fail(actions.reports.setCustom.failed)
 })
 
-actions.table = Reflux.createActions({
-  updateSettings: { children: ['completed', 'failed'] },
-})
-
-/**
- * @param {string} assetUid
- * @param {object} settings
- * @param {string[]} [settings.selected-columns]
- * @param {string} [settings.frozen-column]
- * @param {boolean} [settings.show-group-name]
- * @param {number} [settings.translation-index]
- * @param {boolean} [settings.show-hxl-tags]
- * @param {object} [settings.sort-by]
- * @param {string} [settings.sort-by.fieldId]
- * @param {string} [settings.sort-by.sortValue]
- */
-actions.table.updateSettings.listen((assetUid, settings) => {
-  dataInterface
-    .patchAsset(assetUid, { settings: settings })
-    .done((asset) => {
-      actions.table.updateSettings.completed(asset)
-      actions.resources.updateAsset.completed(asset)
-    })
-    .fail(actions.table.updateSettings.failed)
-})
-
 actions.map = Reflux.createActions({
   setMapStyles: {
     children: ['started', 'completed', 'failed'],
@@ -323,47 +277,6 @@ actions.resources.cloneAsset.failed.listen(() => {
   notify(t('Could not create project!'), 'error')
 })
 
-actions.auth.verifyLogin.listen(() => {
-  dataInterface
-    .selfProfile()
-    .done((data /*, msg, req*/) => {
-      if (data.username) {
-        actions.auth.verifyLogin.loggedin(data)
-      } else {
-        actions.auth.verifyLogin.anonymous(data)
-      }
-    })
-    .fail(actions.auth.verifyLogin.failed)
-})
-
-actions.auth.changePassword.listen((currentPassword, newPassword) => {
-  dataInterface
-    .patchProfile({
-      current_password: currentPassword,
-      new_password: newPassword,
-    })
-    .done(actions.auth.changePassword.completed)
-    .fail(actions.auth.changePassword.failed)
-})
-actions.auth.changePassword.completed.listen(() => {
-  notify(t('changed password successfully'))
-})
-actions.auth.changePassword.failed.listen(() => {
-  notify(t('failed to change password'), 'error')
-})
-
-actions.auth.getApiToken.listen(() => {
-  dataInterface
-    .apiToken()
-    .done((response) => {
-      actions.auth.getApiToken.completed(response.token)
-    })
-    .fail(actions.auth.getApiToken.failed)
-})
-actions.auth.getApiToken.failed.listen(() => {
-  notify(t('failed to load API token'), 'error')
-})
-
 const assetCache = {}
 
 actions.resources.loadAsset.listen((params, refresh = false) => {
@@ -391,6 +304,14 @@ actions.resources.loadAsset.listen((params, refresh = false) => {
     }, 0)
   }
   // the cache entry for this asset is currently loading, do nothing
+})
+
+// Without this, a cached `loadAsset` replays the asset as it was at the last GET, undoing any save made since. Every
+// asset mutation ends in this action, so it is the one place that can keep the cache current.
+actions.resources.updateAsset.completed.listen((asset) => {
+  if (asset?.uid) {
+    assetCache[asset.uid] = asset
+  }
 })
 
 actions.resources.updateSubmissionValidationStatus.listen((uid, sid, data) => {
@@ -422,7 +343,7 @@ actions.resources.deleteSubmission.listen((uid, sid) => {
     .deleteSubmission(uid, sid)
     .done(() => {
       notify(t('submission deleted'))
-      actions.resources.deleteSubmission.completed()
+      actions.resources.deleteSubmission.completed(sid)
       actions.resources.loadAsset({ id: uid })
     })
     .fail(() => {

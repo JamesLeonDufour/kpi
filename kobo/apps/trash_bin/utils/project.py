@@ -59,7 +59,10 @@ def delete_asset(request_author: settings.AUTH_USER_MODEL, asset: Asset):
         rmdir(f'{owner_username}/asset_files/{asset_uid}', default_storage)
 
 
-def _delete_submissions(request_author: settings.AUTH_USER_MODEL, asset: 'kpi.Asset'):
+def _delete_submissions(
+    request_author: settings.AUTH_USER_MODEL,
+    asset: 'kpi.Asset',
+):
 
     # Test if XForm is still valid
     try:
