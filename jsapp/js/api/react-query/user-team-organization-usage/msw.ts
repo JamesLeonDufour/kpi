@@ -1821,6 +1821,7 @@ export const getMeRetrieveResponseMock = (
     uid: faker.helpers.arrayElement([faker.string.alpha({ length: { min: 10, max: 20 } }), undefined]),
   },
   extra_details__uid: faker.string.alpha({ length: { min: 10, max: 20 } }),
+  can_create_assets: faker.datatype.boolean(),
   ...overrideResponse,
 })
 
@@ -1891,6 +1892,7 @@ export const getMePartialUpdateResponseMock = (
     uid: faker.helpers.arrayElement([faker.string.alpha({ length: { min: 10, max: 20 } }), undefined]),
   },
   extra_details__uid: faker.string.alpha({ length: { min: 10, max: 20 } }),
+  can_create_assets: faker.datatype.boolean(),
   ...overrideResponse,
 })
 

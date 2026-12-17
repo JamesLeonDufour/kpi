@@ -7,6 +7,11 @@ import profileStore from '#/stores/profile'
 import { openLibraryNewItemModal } from '../modalForms/openLibraryNewItemModal'
 import myLibraryStore from './myLibraryStore'
 
+interface LibrarySidebarProps {
+  /** `false` for a "Basic account", who cannot create library items. */
+  isNewButtonVisible: boolean
+}
+
 interface LibrarySidebarState {
   myLibraryCount: number | null
   isLoading: boolean
@@ -16,7 +21,7 @@ interface LibrarySidebarState {
  * Displays "NEW" button (for adding a Library item) and two navigation links
  * pointing to "My Library" and "Public Collections".
  */
-export default class LibrarySidebar extends React.Component<{}, LibrarySidebarState> {
+export default class LibrarySidebar extends React.Component<LibrarySidebarProps, LibrarySidebarState> {
   state = {
     myLibraryCount: 0,
     isLoading: true,
@@ -50,15 +55,17 @@ export default class LibrarySidebar extends React.Component<{}, LibrarySidebarSt
 
     return (
       <>
-        <Button
-          type='primary'
-          size='l'
-          isFullWidth
-          isUpperCase
-          isDisabled={!profileStore.isLoggedIn}
-          onClick={this.showLibraryNewModal.bind(this)}
-          label={t('new')}
-        />
+        {this.props.isNewButtonVisible && (
+          <Button
+            type='primary'
+            size='l'
+            isFullWidth
+            isUpperCase
+            isDisabled={!profileStore.isLoggedIn}
+            onClick={this.showLibraryNewModal.bind(this)}
+            label={t('new')}
+          />
+        )}
 
         <bem.FormSidebar m={sidebarModifier}>
           <NavLink className='form-sidebar__navlink' to='/library/my-library'>
