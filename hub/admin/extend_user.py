@@ -11,6 +11,7 @@ from django.contrib.auth.forms import (
     AdminUserCreationForm,
 )
 from django.contrib.auth.forms import UserChangeForm as DjangoUserChangeForm
+from django.contrib.auth.models import Permission
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q, Sum
@@ -220,7 +221,14 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
             {'fields': ('deployed_forms_count', 'monthly_submission_count')},
         ),
     )
-    actions = ['remove', 'delete', 'mark_active', 'mark_inactive']
+    actions = [
+        'remove',
+        'delete',
+        'mark_active',
+        'mark_inactive',
+        'remove_project_creation',
+        'restore_project_creation',
+    ]
 
     class Media:
         css = {'all': ('admin/css/inline_as_fieldset.css',)}
@@ -324,6 +332,32 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
             level=messages.SUCCESS,
         )
 
+    @admin.action(description='Basic account: remove project creation')
+    def remove_project_creation(self, request, queryset, **kwargs):
+        """
+        Remove the `kpi.add_asset` permission from selected users: they can no
+        longer create projects or library items, but keep working on what is
+        shared with them
+        """
+        self._get_add_asset_permission().user_set.remove(*queryset)
+        self.message_user(
+            request,
+            f'{queryset.count()} user(s) can no longer create projects.',
+            level=messages.SUCCESS,
+        )
+
+    @admin.action(description='Restore project creation')
+    def restore_project_creation(self, request, queryset, **kwargs):
+        """
+        Give back the `kpi.add_asset` permission to selected users
+        """
+        self._get_add_asset_permission().user_set.add(*queryset)
+        self.message_user(
+            request,
+            f'{queryset.count()} user(s) can create projects again.',
+            level=messages.SUCCESS,
+        )
+
     def deployed_forms_count(self, obj):
         """
         Gets the count of deployed forms to be displayed on the
@@ -415,6 +449,12 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
             month=today.month,
         ).aggregate(counter=Sum('counter'))
         return instances.get('counter')
+
+    @staticmethod
+    def _get_add_asset_permission() -> Permission:
+        return Permission.objects.get(
+            content_type__app_label='kpi', codename='add_asset'
+        )
 
     def _filter_queryset(self, request, queryset):
         auto_complete = request.path == '/admin/autocomplete/'

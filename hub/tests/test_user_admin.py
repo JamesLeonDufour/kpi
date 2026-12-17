@@ -120,6 +120,30 @@ class ExtendedUserAdminActionsTestCase(TestCase):
         self.someuser.refresh_from_db()
         assert self.someuser.is_active
 
+    def test_remove_project_creation(self):
+        response = self._run_action(
+            'remove_project_creation', [self.someuser, self.anotheruser]
+        )
+
+        assert response.status_code == 200
+        for user in (self.someuser, self.anotheruser):
+            user = User.objects.get(pk=user.pk)
+            assert not user.has_perm('kpi.add_asset')
+            # Only creation goes: the user can still work on shared projects
+            assert user.has_perm('kpi.view_asset')
+            assert user.has_perm('kpi.change_asset')
+        assert '2 user(s) can no longer create projects.' in self._get_messages(
+            response
+        )
+
+    def test_restore_project_creation(self):
+        self._run_action('remove_project_creation', [self.someuser])
+
+        response = self._run_action('restore_project_creation', [self.someuser])
+
+        assert User.objects.get(pk=self.someuser.pk).has_perm('kpi.add_asset')
+        assert '1 user(s) can create projects again.' in self._get_messages(response)
+
     def _get_action_names(self, query_string: str = '') -> list[str]:
         response = self.client.get(f'{self.url}{query_string}')
         choices = response.context['action_form'].fields['action'].choices
