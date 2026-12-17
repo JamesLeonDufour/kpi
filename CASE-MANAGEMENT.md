@@ -300,6 +300,7 @@ The branch is periodically merged with `upstream/main`
 |---|---|---|---|
 | 2026-09-01 | 276 | `36387f17f` | — |
 | 2026-12-02 | 495 | `372fb36d0` (release 2.026.43) | `pre-sync-2026-12-02` |
+| 2026-12-17 | 85 | `f29d7b981` | `pre-sync-2026-12-17` |
 
 Conflicts nearly always land in the same handful of upstream files this
 feature hooks into (see the list under *Architecture*). How they were
@@ -318,6 +319,20 @@ resolved on 2026-12-02:
 Also fixed during that sync: `CaseEvent`'s index now has an explicit name
 (`kobo_cases_table_key_idx`, matching migration `0002`), so `makemigrations`
 no longer proposes a spurious rename for `kobo_cases`.
+
+On 2026-12-17 the only conflict was `jsapp/js/components/Drawer.tsx`: upstream
+replaced the "New" button's legacy modal with `ProjectSettingsModal` and its
+open/close state, next to our `isCaseData`. Both were kept.
+
+The same day, the "Basic account" feature was merged in from
+`feature/basic-account-checkbox` and `feature/basic-account-hide-new-button-v2`
+(both based on `main`). It is not part of Case Management: a checkbox on the
+user's page in the Django admin removes `kpi.add_asset`, `POST /api/v2/imports/`
+then refuses imports that create assets, and `/api/v2/me/` exposes
+`can_create_assets` to hide the "New" buttons. Its conflicts were in
+`hub/admin/extend_user.py` (upstream reworded the "remove" action's
+description; upstream's wording kept) and `Drawer.tsx` (hook added alongside
+`ProjectSettingsModal`; the old `pageState` import is no longer needed).
 
 ### Checklist for the next sync
 
