@@ -9,6 +9,7 @@ import type { CellInfo } from 'react-table'
 import { actions } from '#/actions'
 import { handleApiFail } from '#/api'
 import { flattenErrorBody } from '#/api/flattenErrorBody'
+import { type LimitedCount, formatCount, getKnownPageCount, getPageCount, isExactCount } from '#/api/limitedCount'
 import type { BulkActionResponse } from '#/api/models/bulkActionResponse'
 import { renderQuestionTypeIcon } from '#/assetUtils'
 import bem from '#/bem'
@@ -95,7 +96,7 @@ import type {
   AssetTableSettings,
   FailResponse,
   GetSubmissionsOptions,
-  PaginatedResponse,
+  PaginatedSubmissionsResponse,
   SubmissionResponse,
   SurveyChoice,
   SurveyRow,
@@ -146,7 +147,9 @@ interface DataTableState {
   translationIndex: number
   showGroupName: boolean
   showHXLTags: boolean
-  resultsTotal: number
+  resultsTotal: LimitedCount
+  /** Whether the list goes on past the page on display. */
+  hasNextPage: boolean
   /** A list of rows that are selected. */
   selectedRows: DataTableSelectedRows
   selectAll: boolean
@@ -213,6 +216,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
       showGroupName: true,
       showHXLTags: false,
       resultsTotal: 0,
+      hasNextPage: false,
       selectedRows: {},
       selectAll: false,
       lastChecked: null,
@@ -381,7 +385,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
         [],
         `&query=${encodeURIComponent(JSON.stringify(query))}`,
       )
-      .done((response: PaginatedResponse<SubmissionResponse>) => {
+      .done((response: PaginatedSubmissionsResponse) => {
         this.onBulkProcessingSubmissionsRefreshCompleted(response.results)
       })
       .fail((response: FailResponse) => {
@@ -468,7 +472,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
   }
 
   onGetSubmissionsCompleted(
-    response: PaginatedResponse<SubmissionResponse>,
+    response: PaginatedSubmissionsResponse,
     /** The parameters that the call was made with. */
     options: GetSubmissionsOptions,
   ) {
@@ -480,7 +484,9 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
     }
 
     const results = response.results
-    const lastPage = Math.max(Math.ceil(response.count / this.state.pageSize) - 1, 0)
+    // Without an exact count, we only know the page before has rows.
+    const pageCount = getPageCount(response.count, this.state.pageSize) ?? this.state.currentPage
+    const lastPage = Math.max(pageCount - 1, 0)
 
     if (results && results.length > 0) {
       this.displayedList = list
@@ -491,6 +497,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
           selectAll: false,
           submissions: results,
           resultsTotal: response.count,
+          hasNextPage: response.next !== null,
         },
         () => {
           this._prepColumns(results)
@@ -508,6 +515,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
         selectedRows: {},
         submissions: results,
         resultsTotal: 0,
+        hasNextPage: false,
       })
     } else {
       this.setState({
@@ -609,7 +617,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
     const selectedSubmissions = this.getSelectedSubmissions()
 
     // Show warning if "Select All" would process more rows than are visible on current page
-    const showWarningModal = this.state.selectAll && this.state.resultsTotal > selectedSubmissionIds.length
+    const showWarningModal = this.state.selectAll && this.hasMultiplePages()
 
     const commonProps = {
       fieldXpath: fieldId,
@@ -685,12 +693,14 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
       userCanPartially(PERMISSIONS_CODENAMES.change_submissions, this.props.asset) ||
       userCanPartially(PERMISSIONS_CODENAMES.view_submissions, this.props.asset)
     ) {
-      const res1 = this.state.resultsTotal === 0 ? 0 : this.state.currentPage * this.state.pageSize + 1
-      const res2 = Math.min((this.state.currentPage + 1) * this.state.pageSize, this.state.resultsTotal)
+      const pageStart = this.state.currentPage * this.state.pageSize
+      const res1 = maxPageRes === 0 ? 0 : pageStart + 1
+      const res2 = pageStart + maxPageRes
 
       // To accommodate the checkbox, icon buttons and header text.
       let columnWidth = 100
-      if (this.state.resultsTotal >= 100000) {
+      // Six characters or more, like "100000" or "unknown".
+      if (formatCount(this.state.resultsTotal).length > 5) {
         // Whenever there are more results we need a bit more space for
         // the "X results" text.
         columnWidth += 20
@@ -705,7 +715,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
               {res1} - {res2}
               <br />
               <strong>
-                {this.state.resultsTotal} {t('results')}
+                {formatCount(this.state.resultsTotal)} {t('results')}
               </strong>
             </div>
           </div>
@@ -1201,6 +1211,11 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
     }
   }
 
+  /** Whether the list has rows outside the page on display. */
+  hasMultiplePages() {
+    return this.state.currentPage > 0 || this.state.hasNextPage
+  }
+
   /**
    * Handles whole page bulk checkbox change
    */
@@ -1220,7 +1235,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
     // Useful when the # of results is smaller than the page size.
     const scount = recordKeys(s).length
 
-    if (scount === this.state.resultsTotal) {
+    if (scount === this.state.submissions.length && !this.hasMultiplePages()) {
       this.setState({
         selectedRows: s,
         selectAll: true,
@@ -1268,7 +1283,7 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
           asset={this.props.asset}
           data={this.state.submissions}
           pageSize={this.state.pageSize}
-          totalRowsCount={this.state.resultsTotal}
+          hasMultiplePages={this.hasMultiplePages()}
           selectedRows={this.state.selectedRows}
           selectedAllPages={this.state.selectAll}
           fetchState={this.state.fetchState}
@@ -1354,7 +1369,12 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
       )
     }
 
-    const pages = Math.floor((this.state.resultsTotal - 1) / this.state.pageSize + 1)
+    const pages = getKnownPageCount(
+      this.state.resultsTotal,
+      this.state.pageSize,
+      this.state.currentPage,
+      this.state.hasNextPage,
+    )
 
     const tableClasses = ['-highlight']
     if (this.state.showHXLTags) {
@@ -1454,6 +1474,10 @@ export class DataTable extends React.Component<DataTableProps, DataTableState> {
             pageText={t('Page')}
             ofText={t('of')}
             rowsText={t('rows')}
+            // Without an exact count, the footer can't tell how many pages there are.
+            getPaginationProps={() =>
+              isExactCount(this.state.resultsTotal) ? {} : { ofText: '', renderTotalPagesCount: () => null }
+            }
             getTableProps={() => {
               return {
                 onScroll: this.onTableScroll.bind(this),

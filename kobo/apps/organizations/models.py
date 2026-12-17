@@ -254,8 +254,8 @@ class Organization(AbstractOrganization):
             Organization.objects.prefetch_related('djstripe_customers')
             .filter(
                 djstripe_customers__subscriptions__status__in=ACTIVE_STRIPE_STATUSES,
-                djstripe_customers__subscriptions__items__price__product__metadata__product_type='plan',  # noqa
-                djstripe_customers__subscriptions__items__price__product__metadata__mmo_enabled='true',  # noqa
+                djstripe_customers__subscriptions__items__price__product__metadata__product_type='plan',  # noqa: E501
+                djstripe_customers__subscriptions__items__price__product__metadata__mmo_enabled='true',  # noqa: E501
                 djstripe_customers__subscriber=self.id,
             )
             .exists()
@@ -304,7 +304,7 @@ class Organization(AbstractOrganization):
         )
         return OrgOwnershipTransferInvite.objects.filter(
             metadata__organization_id=str(self.id),
-            status=OrgOwnershipTransferInvite.Status.PENDING,
+            status__in=OrgOwnershipTransferInvite.ACTIVE_STATUSES,
         ).exists()
 
 

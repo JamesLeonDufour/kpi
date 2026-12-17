@@ -666,7 +666,7 @@ class SubmissionSupplement(AbstractTimeStampedModel):
                 if isinstance(field_key, str):
                     output_data_for_question[field_key] = field_data
                 else:
-                    # see https://stackoverflow.com/questions/13687924/setting-a-value-in-a-nested-python-dictionary-given-a-list-of-indices-and-value  # noqa
+                    # see https://stackoverflow.com/questions/13687924/setting-a-value-in-a-nested-python-dictionary-given-a-list-of-indices-and-value  # noqa: E501
                     current = output_data_for_question
                     for key_str in field_key[:-1]:
                         current = current.setdefault(key_str, {})
@@ -1189,10 +1189,12 @@ class SubsequenceBulkActionItem(AbstractTimeStampedModel):
         service.cancel_google_operation(self.service_id)
 
     def _get_external_service(self):
+        from .integrations.gemini.gemini_transcribe import GeminiTranscriptionService
         from .integrations.google.google_transcribe import GoogleTranscriptionService
         from .integrations.google.google_translate import GoogleTranslationService
 
         service_class_by_action = {
+            Action.AUTOMATIC_GEMINI_TRANSCRIPTION: GeminiTranscriptionService,
             Action.AUTOMATIC_GOOGLE_TRANSCRIPTION: GoogleTranscriptionService,
             Action.AUTOMATIC_GOOGLE_TRANSLATION: GoogleTranslationService,
         }
