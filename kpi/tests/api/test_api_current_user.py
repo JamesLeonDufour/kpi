@@ -2,6 +2,7 @@ from datetime import datetime
 
 from constance.test import override_config
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.test import RequestFactory, override_settings
 from django.utils import timezone
 from freezegun import freeze_time
@@ -265,7 +266,22 @@ class CurrentUserTestCase(BaseTestCase):
             },
             'last_login': None,
             'extra_details__uid': self.user.extra_details.uid,
+            'can_create_assets': True,
         }
+
+    def test_can_create_assets_is_false_for_a_basic_account(self):
+        """
+        A "Basic account" is a user whose `kpi.add_asset` permission was
+        removed (Django admin action "Basic account: remove project creation")
+        """
+        self.client.force_authenticate(self.user)
+        assert self.client.get(self.url).data['can_create_assets'] is True
+
+        self.user.user_permissions.remove(
+            Permission.objects.get(content_type__app_label='kpi', codename='add_asset')
+        )
+
+        assert self.client.get(self.url).data['can_create_assets'] is False
 
     @override_config(EXPOSE_GIT_REV=True)
     @override_settings(

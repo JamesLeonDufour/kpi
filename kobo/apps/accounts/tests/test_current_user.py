@@ -28,7 +28,8 @@ class CurrentUserAPITestCase(APITestCase):
         other_social_account = baker.make('socialaccount.SocialAccount')
         # This modifies the user account
         self.client.get(self.url)
-        with self.assertNumQueries(FuzzyInt(3, 5)):
+        # One more query than before for `can_create_assets`
+        with self.assertNumQueries(FuzzyInt(3, 6)):
             res = self.client.get(self.url)
         for social_account in social_accounts:
             self.assertContains(res, social_account.uid)

@@ -47,4 +47,9 @@ export interface PatchedCurrentUser {
   readonly accepted_tos?: boolean
   readonly organization?: PatchedCurrentUserOrganization
   readonly extra_details__uid?: string
+  /**
+   * False for a "Basic account" (a user without the `kpi.add_asset`
+   * permission): the front end then hides the "New" buttons
+   */
+  readonly can_create_assets?: boolean
 }
