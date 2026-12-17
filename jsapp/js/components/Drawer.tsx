@@ -5,6 +5,7 @@ import Button from '#/components/common/ButtonNew'
 import LibrarySidebar from '#/components/library/librarySidebar'
 import HelpBubble from '#/components/support/helpBubble'
 import envStore from '#/envStore'
+import { useCanCreateAssets } from '#/hooks/useCanCreateAssets'
 import pageState from '#/pageState.store'
 import RequireAuth from '#/router/requireAuth'
 import { PROJECTS_ROUTES, ROUTES } from '#/router/routerConstants'
@@ -22,7 +23,8 @@ const AccountSidebar = lazy(() => import('#/account/accountSidebar'))
  *   - "Library" button
  *   - Github link button
  *   - `HelpBubble` trigger button
- * - the wider contextual sidebar, showing "new" button and one of these based on current route:
+ * - the wider contextual sidebar, showing "new" button (unless the user is a "Basic account", who cannot create
+ *   projects) and one of these based on current route:
  *   - list of toggleable Deployed/Draft/Archived projects - when viewing project(s) related routes
  *   - "My Library" and "Public Collections" - when viewing library related routes
  *   - links to different routes - when viewing account routes
@@ -31,6 +33,7 @@ export default function Drawer() {
   const location = useLocation()
   const isAccount = location.pathname.startsWith(ROUTES.ACCOUNT_ROOT)
   const isLibrary = location.pathname.startsWith(ROUTES.LIBRARY)
+  const canCreateAssets = useCanCreateAssets()
 
   function openNewFormModal(evt: React.MouseEvent<HTMLButtonElement>) {
     evt.preventDefault()
@@ -63,7 +66,7 @@ export default function Drawer() {
       <bem.KDrawer__sidebar>
         {isLibrary && (
           <bem.FormSidebarWrapper>
-            <LibrarySidebar />
+            <LibrarySidebar isNewButtonVisible={canCreateAssets} />
           </bem.FormSidebarWrapper>
         )}
 
@@ -77,12 +80,14 @@ export default function Drawer() {
 
         {!isLibrary && !isAccount && (
           <bem.FormSidebarWrapper>
-            {/* For CSS flex's sake */}
-            <div>
-              <Button size='lg' fullWidth disabled={!profileStore.isLoggedIn} onClick={openNewFormModal}>
-                {t('new').toUpperCase()}
-              </Button>
-            </div>
+            {canCreateAssets && (
+              // For CSS flex's sake
+              <div>
+                <Button size='lg' fullWidth disabled={!profileStore.isLoggedIn} onClick={openNewFormModal}>
+                  {t('new').toUpperCase()}
+                </Button>
+              </div>
+            )}
 
             <SidebarFormsList />
           </bem.FormSidebarWrapper>

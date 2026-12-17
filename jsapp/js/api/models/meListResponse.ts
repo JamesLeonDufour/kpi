@@ -32,4 +32,5 @@ export interface MeListResponse {
   accepted_tos: boolean
   organization: MeListResponseOrganization
   extra_details__uid: string
+  can_create_assets: boolean
 }

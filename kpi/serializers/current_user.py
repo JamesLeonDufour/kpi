@@ -6,9 +6,11 @@ from allauth.mfa.utils import is_mfa_enabled
 from constance import config
 from django.conf import settings
 from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.models import Permission
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as t
 from drf_spectacular.types import OpenApiTypes
@@ -57,6 +59,7 @@ class CurrentUserSerializer(serializers.ModelSerializer):
     accepted_tos = serializers.SerializerMethodField()
     organization = serializers.SerializerMethodField()
     extra_details__uid = serializers.SerializerMethodField()
+    can_create_assets = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -81,6 +84,7 @@ class CurrentUserSerializer(serializers.ModelSerializer):
             'accepted_tos',
             'organization',
             'extra_details__uid',
+            'can_create_assets',
         )
         read_only_fields = (
             'email',
@@ -104,6 +108,23 @@ class CurrentUserSerializer(serializers.ModelSerializer):
         if not most_recent_tos_update:
             return True
         return last_accepted > most_recent_tos_update
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_can_create_assets(self, obj: User) -> bool:
+        """
+        False for a "Basic account" (a user without the `kpi.add_asset`
+        permission): the front end then hides the "New" buttons
+        """
+        user = get_database_user(obj)
+        if user.is_superuser:
+            return True
+        # Same answer as `user.has_perm('kpi.add_asset')` in one query, instead
+        # of loading every permission of the user on each `/me` request
+        return Permission.objects.filter(
+            Q(user=user) | Q(group__user=user),
+            content_type__app_label='kpi',
+            codename='add_asset',
+        ).exists()
 
     @extend_schema_field(DateJoinedField)
     def get_date_joined(self, obj):
