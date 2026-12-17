@@ -11,10 +11,11 @@ from django.contrib.auth.forms import (
     AdminUserCreationForm,
 )
 from django.contrib.auth.forms import UserChangeForm as DjangoUserChangeForm
+from django.contrib.auth.models import Permission
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q, Sum
-from django.forms import CharField
+from django.forms import BooleanField, CharField
 from django.http import HttpRequest
 from django.urls import reverse
 from django.utils import timezone
@@ -39,6 +40,10 @@ from .filters import UserAdvancedSearchFilter
 from .mixins import AdvancedSearchMixin
 
 
+def get_add_asset_permission() -> Permission:
+    return Permission.objects.get(content_type__app_label='kpi', codename='add_asset')
+
+
 def validate_superuser_auth(obj, can_save_as_superuser: bool) -> bool:
     if (
         can_save_as_superuser
@@ -58,6 +63,26 @@ class UserChangeForm(DjangoUserChangeForm):
         help_text=USERNAME_INVALID_MESSAGE,
         validators=username_validators,
     )
+    # Not a model field: it reflects, and on save sets, the user's
+    # `kpi.add_asset` permission (see `ExtendedUserAdmin.save_related()`)
+    basic_account = BooleanField(
+        label='Basic account',
+        required=False,
+        help_text=(
+            'Cannot create projects or library items: removes the "Kpi | asset |'
+            ' Can add asset" permission. Projects shared with this user stay'
+            ' usable within the permissions granted on them.'
+        ),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.fields['basic_account'].initial = (
+                not self.instance.user_permissions.filter(
+                    pk=get_add_asset_permission().pk
+                ).exists()
+            )
 
     def clean(self):
         cleaned_data = super().clean()
@@ -242,6 +267,12 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
     def get_fieldsets(self, request: HttpRequest, obj=...):
         fieldsets = copy.deepcopy(super().get_fieldsets(request, obj))
         if obj and obj.pk is not None:
+            for fieldset_name, fieldset_options in fieldsets:
+                fields = list(fieldset_options.get('fields', []))
+                if 'is_superuser' in fields:
+                    # Show "Basic account" right under "Superuser status"
+                    fields.insert(fields.index('is_superuser') + 1, 'basic_account')
+                    fieldset_options['fields'] = tuple(fields)
             if user_is_managed_by_sso(obj):
                 for fieldset_name, fieldset_options in fieldsets:
                     fields = list(fieldset_options.get('fields', []))
@@ -251,6 +282,17 @@ class ExtendedUserAdmin(AdvancedSearchMixin, UserAdmin):
                     ]
                     fieldset_options['fields'] = tuple(fields)
         return fieldsets
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        # After the permissions widget (`user_permissions`) was saved, so that
+        # ticking or unticking "Basic account" wins over it
+        if change and 'basic_account' in form.changed_data:
+            add_asset_permission = get_add_asset_permission()
+            if form.cleaned_data['basic_account']:
+                form.instance.user_permissions.remove(add_asset_permission)
+            else:
+                form.instance.user_permissions.add(add_asset_permission)
 
     @admin.action(description='Move selected users to trash (keep their usernames)')
     def remove(self, request, queryset, **kwargs):

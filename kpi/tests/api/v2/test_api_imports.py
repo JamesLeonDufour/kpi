@@ -7,13 +7,20 @@ import openpyxl
 import responses
 import xlwt
 from ddt import data, ddt, unpack
+from django.contrib.auth.models import Permission
 from django.db import transaction
 from django.test import override_settings
 from rest_framework import status
 from rest_framework.reverse import reverse
 
 from kobo.apps.kobo_auth.shortcuts import User
-from kpi.constants import ASSET_TYPE_BLOCK, ASSET_TYPE_QUESTION, PERM_MANAGE_ASSET
+from kpi.constants import (
+    ASSET_TYPE_BLOCK,
+    ASSET_TYPE_COLLECTION,
+    ASSET_TYPE_QUESTION,
+    ASSET_TYPE_SURVEY,
+    PERM_MANAGE_ASSET,
+)
 from kpi.models import Asset, ImportTask, ObjectPermission
 from kpi.models.import_export_task import ImportExportStatusChoices
 from kpi.tests.base_test_case import BaseTestCase
@@ -2020,3 +2027,73 @@ class LibraryImportOwnershipTest(BaseTestCase):
         self.assertTrue(Asset.objects.filter(uid=collection.uid).exists())
         for other in children[1:]:
             self.assertTrue(Asset.objects.filter(uid=other.uid).exists())
+
+
+class ImportWithoutAddAssetPermissionTest(BaseTestCase):
+    """
+    A user without the model-level `kpi.add_asset` permission ("Basic account")
+    cannot create assets by importing, but can still replace the form of an
+    existing project
+    """
+
+    fixtures = ['test_data']
+
+    URL_NAMESPACE = ROUTER_URL_NAMESPACE
+
+    def setUp(self):
+        self.client.login(username='someuser', password='someuser')
+        self.user = User.objects.get(username='someuser')
+        self.asset = Asset.objects.get(pk=1)
+        self.user.user_permissions.remove(
+            Permission.objects.get(content_type__app_label='kpi', codename='add_asset')
+        )
+        self.post_url = reverse(self._get_endpoint('importtask-list'))
+
+    def test_cannot_import_as_new_asset(self):
+        assets_count = Asset.objects.count()
+
+        response = self.client.post(self.post_url, self._get_task_data())
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert not ImportTask.objects.filter(user=self.user).exists()
+        assert Asset.objects.count() == assets_count
+
+    def test_cannot_import_into_a_collection(self):
+        collection = Asset.objects.create(
+            owner=self.user, asset_type=ASSET_TYPE_COLLECTION, name='Collection'
+        )
+        task_data = self._get_task_data()
+        task_data['destination'] = self._get_asset_url(collection)
+
+        response = self.client.post(self.post_url, task_data)
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_can_replace_the_form_of_an_existing_project(self):
+        project = Asset.objects.create(
+            owner=self.user,
+            asset_type=ASSET_TYPE_SURVEY,
+            name='Existing project',
+            content={'survey': [{'type': 'text', 'name': 'q1', 'label': ['Q1']}]},
+        )
+        task_data = self._get_task_data()
+        task_data['destination'] = self._get_asset_url(project)
+
+        response = self.client.post(self.post_url, task_data)
+
+        assert response.status_code == status.HTTP_201_CREATED
+        # Task should complete right away due to `CELERY_TASK_ALWAYS_EAGER`
+        task = ImportTask.objects.get(uid=response.data['uid'])
+        assert task.status == ImportExportStatusChoices.COMPLETE
+
+    def _get_asset_url(self, asset: Asset) -> str:
+        return reverse(
+            self._get_endpoint('asset-detail'), kwargs={'uid_asset': asset.uid}
+        )
+
+    def _get_task_data(self) -> dict:
+        encoded_xlsx = base64.b64encode(self.asset.to_xlsx_io().read())
+        return {
+            'base64Encoded': 'base64:' + to_str(encoded_xlsx),
+            'name': 'I was imported via XLS!',
+        }
